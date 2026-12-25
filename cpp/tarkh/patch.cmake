@@ -120,7 +120,7 @@ struct webgpu_context_struct {
         set(needle "webgpu_pipeline memset_pipeline;")
         tvq_replace("${needle}" "${needle}
     webgpu_pipeline tvq_rotate, tvq_matmul[4], tvq_mixed_matmul;
-    webgpu_pipeline neu_rotate, neu_matmul, neu_moe;
+    webgpu_pipeline neu_rotate, neu_matmul, neu_moe, neu_pair;
     wgpu::Buffer packed_scratch;
     uint32_t neu_dispatches = 0;
     uint32_t tvq_dispatches = 0;")
@@ -132,6 +132,9 @@ ${needle}")
             // no-ops")
         tvq_replace("${needle}" "if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && (is_tvq(src0->type) || is_neutrino(src0->type))) {
         return packed_encode(ctx, node);
+    }
+    if (ctx->neu_active && (node->op == GGML_OP_ADD || node->op == GGML_OP_UNARY)) {
+        if (auto cmd = neu_pair(ctx, cgraph, node_idx, num_encoded_ops)) return cmd;
     }
     if (ctx->neu_active && (node->op == GGML_OP_SCALE || node->op == GGML_OP_ADD)) {
         if (auto cmd = neu_fuse(ctx, cgraph, node_idx, num_encoded_ops)) return cmd;
@@ -163,7 +166,7 @@ if(TARGET ggml-webgpu)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
         file(READ "${path}" ${shader})
     endforeach()
-    foreach(shader rotate matmul moe)
+    foreach(shader rotate matmul moe pair)
         set(path "${CMAKE_CURRENT_LIST_DIR}/../neutrino/${shader}.wgsl")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
         file(READ "${path}" neu_${shader})
@@ -172,6 +175,7 @@ if(TARGET ggml-webgpu)
     file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/tvq-wgsl.hpp" CONTENT
         "static const char * neu_rotate_src = R\"wgsl(${params}${neu_rotate})wgsl\";
          static const char * neu_moe_src = R\"wgsl(${neu_moe})wgsl\";
+         static const char * neu_pair_src = R\"wgsl(${neu_pair})wgsl\";
          static const char * neu_matmul_src = R\"wgsl(${params}${neu_matmul})wgsl\";
          static const char * neu_scalar_src = R\"wgsl(${params}
 fn neu_dot4(a: u32, b: u32) -> i32 {
