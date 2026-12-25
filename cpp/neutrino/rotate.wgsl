@@ -11,11 +11,54 @@ fn had4(t: vec4f) -> vec4f {
     return vec4f(a.xy+a.zw,a.xy-a.zw);
 }
 
+var<workgroup> counts: array<atomic<u32>,128>;
+var<workgroup> offsets: array<u32,128>;
+var<workgroup> total: atomic<u32>;
+
+// Pack up to 1024 expert assignments in groups of four. The expert path leaves
+// 2*k words free after each rotated vector. At most 1024 + 3*128 slots are needed.
+fn route(first: u32, lane: u32) {
+    var experts: vec4u;
+    var ranks: vec4u;
+    for (var i=0u; i<4u; i++) {
+        let v = first+lane+i*256u;
+        if (v<p.count) {
+            let e = ids[p.ids+v%p.slots+(v/p.slots)*p.is1];
+            experts[i] = e;
+            ranks[i] = atomicAdd(&counts[e],1u);
+        }
+    }
+    workgroupBarrier();
+    if (lane<128u) {
+        let n = atomicLoad(&counts[lane]);
+        offsets[lane] = atomicAdd(&total,(n+3u)/4u);
+    }
+    workgroupBarrier();
+    let header = first*(3u*p.k+64u)+p.k;
+    if (lane==0u) { scratch[header] = atomicLoad(&total); }
+    for (var i=0u; i<4u; i++) {
+        let v = first+lane+i*256u;
+        if (v<p.count) {
+            let e = experts[i];
+            let j = ranks[i];
+            let start = header+4u+offsets[e]*4u;
+            scratch[start+j] = v;
+            if (j+1u==atomicLoad(&counts[e])) {
+                for (var t=j+1u; t%4u!=0u; t++) { scratch[start+t] = p.count; }
+            }
+        }
+    }
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) g: vec3u,
         @builtin(num_workgroups) grid: vec3u) {
     let v = g.x + grid.x*g.y;
-    if (v >= p.count) { return; }
+    if (v >= p.count) {
+        let first = (v-p.count)*1024u;
+        if (p.cb>=128u && first<p.count && p.k>=1152u) { route(first,lane); }
+        return;
+    }
     let slot = v % p.slots;
     let token = v / p.slots;
     let src = p.x + (slot % p.xslots)*p.xs1 + token*p.xs2;

@@ -49,21 +49,13 @@ fn tb(lut: u32, base: u32, r: u32, e: u32, rows: u32, experts: u32, part: u32) -
     var sum = vec4f(0.0);
     for (var j=0u; j<p.k; j+=576u) {
         let tile = start+((r/32u)*(p.k/576u)+j/576u)*words*32u+r%32u;
-        // A 32-bit window holds three consecutive 16-bit indices at rates up to 8.
         for (var i=part*36u; i<(part+1u)*36u; i+=3u) {
-            let end = (rate%2u)*16u+(i+3u)*rate;
-            let word = (end-1u)/32u;
-            let shift = (word+1u)*32u-end;
-            let prev = select(word-1u,words-1u,word==0u);
-            let low = weights[tile+word*32u];
-            let high = weights[tile+prev*32u];
-            let codes = (low>>shift) | select(high<<(32u-shift),0u,shift==0u);
+            let codes = tb_codes(tile,rate,words,i);
             for (var j4=0u; j4<3u; j4++) {
                 let code = (codes>>((2u-j4)*rate))&65535u;
-                let entry = i32(weights[lut+code]);
-                let w = vec4i(extractBits(entry,0u,8u),extractBits(entry,8u,8u),extractBits(entry,16u,8u),extractBits(entry,24u,8u));
+                let w = tb_weight(lut,code);
                 let x = base+j+4u*(i+j4);
-                sum += vec4f(w)*bitcast<vec4f>(vec4u(scratch[x],scratch[x+1u],scratch[x+2u],scratch[x+3u]));
+                sum += w*bitcast<vec4f>(vec4u(scratch[x],scratch[x+1u],scratch[x+2u],scratch[x+3u]));
             }
         }
     }

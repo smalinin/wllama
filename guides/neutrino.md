@@ -27,7 +27,7 @@ w.setCompat(null);
 try {
   const file = document.querySelector('input[type=file]').files[0];
   await w.loadModel([file], {
-    n_ctx: 512, n_batch: 32, n_ubatch: 32, n_threads: 6,
+    n_ctx: 512, n_batch: 256, n_ubatch: 256, n_threads: 6,
     n_gpu_layers: 999, // use 0 for WASM CPU
   });
   const reply = await w.createChatCompletion({
@@ -40,6 +40,8 @@ try {
   await w.exit();
 }
 ```
+
+For longer prompts on WebGPU, try `n_batch: 256` and `n_ubatch: 256` if memory allows. When a batch has at least 32 tokens, the kernel groups inputs by expert and reuses each set of decoded weights for up to four inputs. Smaller batches and single-token generation use the original kernel.
 
 ## Optional recurrent draft
 

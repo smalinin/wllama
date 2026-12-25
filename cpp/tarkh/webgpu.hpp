@@ -24,14 +24,18 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
     if (neu && ctx->batch_compute_passes) ctx->neu_active = true;
     const bool mixed = tvq_mixed(w->type);
     const uint32_t cb = neu ? uint32_t(w->type) : mixed ? 0 : tvq_codebook_bytes(w->type);
+    const uint32_t count = dst->ne[1] * dst->ne[2];
+    const bool grouped = neu && ids && count >= 256 && (w->ne[0] == 1152 || w->ne[0] == 2304);
     auto & rotate = neu ? gpu.neu_rotate : gpu.tvq_rotate;
-    auto & matmul = neu ? gpu.neu_matmul : mixed ? gpu.tvq_mixed_matmul : gpu.tvq_matmul[w->type - WLLAMA_TVQ2];
+    auto & matmul = grouped ? gpu.neu_grouped : neu ? gpu.neu_matmul : mixed ? gpu.tvq_mixed_matmul : gpu.tvq_matmul[w->type - WLLAMA_TVQ2];
     if (!rotate.pipeline) {
         rotate = ggml_webgpu_create_pipeline(gpu.device, neu ? neu_rotate_src : tvq_rotate_src,
                                              neu ? "neu_rotate" : "tvq_rotate");
     }
     if (!matmul.pipeline) {
-        if (neu) {
+        if (grouped) {
+            matmul = ggml_webgpu_create_pipeline(gpu.device, neu_grouped_src, "neu_grouped");
+        } else if (neu) {
             const auto * shader = gpu.capabilities.supports_dot_product ? neu_matmul_src : neu_scalar_src;
             matmul = ggml_webgpu_create_pipeline(gpu.device, shader, "neu_matmul");
         } else {
@@ -41,7 +45,6 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
             matmul = ggml_webgpu_create_pipeline(gpu.device, tvq_matmul_src, "tvq_matmul", constants);
         }
     }
-    const uint32_t count = dst->ne[1] * dst->ne[2];
     const uint32_t k = w->ne[0], n = w->ne[1];
     const size_t bytes = size_t(count) * (neu ? 3 * k + 64 : k + 2) * 4;
     if (!gpu.packed_scratch || gpu.packed_scratch.GetSize() < bytes) {
@@ -67,8 +70,11 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
     const auto weight = ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, w);
     const auto limit = gpu.capabilities.limits.maxComputeWorkgroupsPerDimension;
     uint32_t ax, ay, bx, by;
-    compute_2d_workgroups(count, limit, ax, ay);
-    compute_2d_workgroups(count * (neu ? (n + 31) / 32 : n / 4), limit, bx, by);
+    // One extra rotate workgroup packs each chunk. Each of the 128 experts can pad its last tile by three slots.
+    const uint32_t chunks = grouped ? CEIL_DIV(count, 1024u) : 0;
+    const uint32_t tiles = grouped ? CEIL_DIV(count + chunks * 3u * 128u, 4u) : count;
+    compute_2d_workgroups(count + chunks, limit, ax, ay);
+    compute_2d_workgroups(tiles * (neu ? (n + 31) / 32 : n / 4), limit, bx, by);
     auto result =
         ggml_backend_webgpu_build_multi(ctx, {{rotate,
                                                params,
