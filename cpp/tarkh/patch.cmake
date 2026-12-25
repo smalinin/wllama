@@ -90,6 +90,33 @@ ${needle}
         return;
     }")
     elseif(target STREQUAL "ggml-webgpu")
+        tvq_replace([=[struct webgpu_context_struct {]=] [=[#include "neutrino-groups.hpp"
+struct webgpu_context_struct {
+    bool neu_active = false;
+    size_t neu_cursor = 0;
+    std::vector<neutrino_group> neu_groups;]=])
+        tvq_replace([=[    uint32_t num_batched_kernels  = 0;]=] [=[    ctx->neu_cursor = 0;
+    uint32_t num_batched_kernels  = 0;]=])
+        tvq_replace([=[webgpu_ctx->global_ctx->command_submit_batch_size + WEBGPU_NUM_PARAM_SLOT_SAFETY_MARGIN]=] [=[std::max(neutrino_batch, webgpu_ctx->global_ctx->command_submit_batch_size) + WEBGPU_NUM_PARAM_SLOT_SAFETY_MARGIN]=])
+        tvq_replace([=[if (num_batched_kernels >= ctx->global_ctx->command_submit_batch_size)]=] [=[if (num_batched_kernels >= (ctx->neu_active ? neutrino_batch : ctx->global_ctx->command_submit_batch_size))]=])
+        tvq_replace([=[        std::vector<wgpu::BindGroupEntry> entries            = dispatch.bind_group_entries;]=] [=[        param_offsets.push_back(param_offset);
+        neutrino_group * slot = nullptr;
+        if (ctx->neu_active && ctx->neu_cursor < 8192) {
+            if (ctx->neu_cursor == ctx->neu_groups.size()) ctx->neu_groups.emplace_back();
+            slot = &ctx->neu_groups[ctx->neu_cursor++];
+            if (slot->matches(dispatch, param_offset)) {
+                bind_groups.push_back(slot->group);
+                continue;
+            }
+        }
+        std::vector<wgpu::BindGroupEntry> entries            = dispatch.bind_group_entries;]=])
+        tvq_replace([=[        bind_groups.push_back(ctx->global_ctx->device.CreateBindGroup(&bind_group_desc));
+        param_offsets.push_back(param_offset);]=] [=[        bind_groups.push_back(ctx->global_ctx->device.CreateBindGroup(&bind_group_desc));
+        if (slot) {
+            *slot = {dispatch.pipeline.pipeline, dispatch.bind_group_entries, bind_groups.back(), param_offset};
+        }]=])
+        tvq_replace([=[    if (contains_set_rows) {]=] [=[    if (ctx->neu_cursor < ctx->neu_groups.size()) ctx->neu_groups.resize(ctx->neu_cursor);
+    if (contains_set_rows) {]=])
         set(needle "webgpu_pipeline memset_pipeline;")
         tvq_replace("${needle}" "${needle}
     webgpu_pipeline tvq_rotate, tvq_matmul[4], tvq_mixed_matmul;

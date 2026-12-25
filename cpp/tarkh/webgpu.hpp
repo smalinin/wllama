@@ -21,6 +21,7 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
     auto * ids = dst->op == GGML_OP_MUL_MAT_ID ? dst->src[2] : nullptr;
     auto & gpu = *ctx->global_ctx;
     const bool neu = is_neutrino(w->type);
+    if (neu && ctx->batch_compute_passes) ctx->neu_active = true;
     const bool mixed = tvq_mixed(w->type);
     const uint32_t cb = neu ? uint32_t(w->type) : mixed ? 0 : tvq_codebook_bytes(w->type);
     auto & rotate = neu ? gpu.neu_rotate : gpu.tvq_rotate;
