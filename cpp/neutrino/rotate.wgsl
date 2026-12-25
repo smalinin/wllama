@@ -91,7 +91,7 @@ fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) g: ve
         let b = p.w+k+m*m+1347u+(k/128u)*(p.n/32u)*528u+16u*p.n+lane*(k/2u);
         var acc = vec2f(0.0);
         // Unroll reads but keep the order of the rank-32 correction sums.
-        for (var i=0u; i<k; i+=16u) {
+        for (var i=0u; i<k; i+=32u) {
             acc += unpack2x16float(weights[b+i/2u])*vec2f(x[src+i],x[src+i+1u]);
             acc += unpack2x16float(weights[b+i/2u+1u])*vec2f(x[src+i+2u],x[src+i+3u]);
             acc += unpack2x16float(weights[b+i/2u+2u])*vec2f(x[src+i+4u],x[src+i+5u]);
@@ -100,6 +100,14 @@ fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) g: ve
             acc += unpack2x16float(weights[b+i/2u+5u])*vec2f(x[src+i+10u],x[src+i+11u]);
             acc += unpack2x16float(weights[b+i/2u+6u])*vec2f(x[src+i+12u],x[src+i+13u]);
             acc += unpack2x16float(weights[b+i/2u+7u])*vec2f(x[src+i+14u],x[src+i+15u]);
+            acc += unpack2x16float(weights[b+i/2u+8u])*vec2f(x[src+i+16u],x[src+i+17u]);
+            acc += unpack2x16float(weights[b+i/2u+9u])*vec2f(x[src+i+18u],x[src+i+19u]);
+            acc += unpack2x16float(weights[b+i/2u+10u])*vec2f(x[src+i+20u],x[src+i+21u]);
+            acc += unpack2x16float(weights[b+i/2u+11u])*vec2f(x[src+i+22u],x[src+i+23u]);
+            acc += unpack2x16float(weights[b+i/2u+12u])*vec2f(x[src+i+24u],x[src+i+25u]);
+            acc += unpack2x16float(weights[b+i/2u+13u])*vec2f(x[src+i+26u],x[src+i+27u]);
+            acc += unpack2x16float(weights[b+i/2u+14u])*vec2f(x[src+i+28u],x[src+i+29u]);
+            acc += unpack2x16float(weights[b+i/2u+15u])*vec2f(x[src+i+30u],x[src+i+31u]);
         }
         scratch[aux+32u+lane] = bitcast<u32>(acc.x+acc.y);
     }
