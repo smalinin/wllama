@@ -156,8 +156,15 @@ export const classifyGguf = async (blob: Blob): Promise<GgufRole> => {
   }
   if (info.arch === 'clip') return { role: 'mmproj' };
   if (info.type === 'adapter') return { role: 'lora' };
-  if (info.arch === 'dflash')
-    return { role: 'draft', spec_type: 'draft-dflash' };
+  if (info.arch === 'dflash') {
+    const recurrent =
+      info.tensorNames.includes('rec_norm.weight') &&
+      info.tensorNames.includes('draft_embd.weight');
+    return {
+      role: 'draft',
+      spec_type: recurrent ? 'draft-dspark' : 'draft-dflash',
+    };
+  }
   if (info.arch === 'eagle3')
     return { role: 'draft', spec_type: 'draft-eagle3' };
   // MTP sidecar (convert_hf_to_gguf.py --mtp) only has the MTP blocks, the last shard of a split model can too
@@ -240,6 +247,12 @@ export const prepareBlobs = async (
     ? { blob: blobMmproj, name: MMPROJ_FILE_NAME }
     : null;
   const d = draft as { blob: Blob; spec_type: string } | null;
+  if (
+    d?.spec_type === 'draft-dspark' &&
+    (await readGgufInfo(blobs[0])).arch !== 'inkling2_loop'
+  ) {
+    throw new Error('Neutrino 2 draft requires an Inkling2 Loop target');
+  }
   const draftShard = d
     ? { blob: d.blob, name: DRAFT_FILE_NAME, spec_type: d.spec_type }
     : null;

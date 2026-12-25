@@ -35,6 +35,8 @@ ${needle}
     [WLLAMA_TVQ_MIX56] = { .type_name = \"tvq_mix56\", .blck_size = 256, .type_size = 100, .is_quantized = true },
     [WLLAMA_TVQ_MIX80] = { .type_name = \"tvq_mix80\", .blck_size = 256, .type_size = 108, .is_quantized = true },
     [WLLAMA_TVQ4]  = { .type_name = \"tvq4\",   .blck_size = 256, .type_size = 132, .is_quantized = true },")
+    elseif(name MATCHES "^(llama-arch|dflash|llama-kv-cache-iswa)[.]cpp$")
+        include("${CMAKE_CURRENT_LIST_DIR}/../neutrino/draft.cmake")
     elseif(name STREQUAL "eagle3.cpp")
         # Tarkh fuses normalized hidden and token inputs before the attention projections.
         tvq_replace("const int64_t n_embd_attn_input = 2 * n_embd;" [=[
@@ -158,6 +160,9 @@ endfunction()
 tvq_source(llama src/llama-model-loader.cpp)
 tvq_source(llama src/llama-vocab.cpp)
 tvq_source(llama src/models/eagle3.cpp)
+tvq_source(llama src/llama-arch.cpp)
+tvq_source(llama src/llama-kv-cache-iswa.cpp)
+tvq_source(llama src/models/dflash.cpp)
 tvq_source(ggml-base ggml/src/ggml.c)
 tvq_source(ggml-cpu ggml/src/ggml-cpu/ggml-cpu.c)
 if(TARGET ggml-webgpu)

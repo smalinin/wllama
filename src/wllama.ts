@@ -718,6 +718,14 @@ export class Wllama {
           : undefined,
         loraBlobs
       );
+      if (modelFiles.draft?.spec_type === 'draft-dspark') {
+        if (params.spec_draft_p_min) {
+          throw new Error('Neutrino 2 draft requires spec_draft_p_min = 0');
+        }
+        if (params.n_gpu_layers === 0 && params.spec_draft_ngl == null) {
+          params = { ...params, spec_draft_ngl: 0 };
+        }
+      }
     } catch (e) {
       throw new WllamaError((e as Error).message, 'load_error');
     }

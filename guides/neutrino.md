@@ -41,6 +41,29 @@ try {
 }
 ```
 
+## Optional recurrent draft
+
+In the basic demo select both `neutrino-2-packed.gguf` and `neutrino-2-draft.gguf` (244,742,592 bytes). File order does not matter. Select only the main file to turn speculative decoding off.
+
+```js
+await w.loadModel([model, draft], {
+  n_gpu_layers: 999, n_threads: 6,
+  n_ctx: 512, n_batch: 32, n_ubatch: 32,
+  spec_draft_n_max: 3,
+});
+const reply = await w.createCompletion({
+  prompt: 'def fibonacci(n):\n    if n <= 1:\n        return n\n    return',
+  temperature: 0, max_tokens: 32,
+});
+console.log(reply.timings?.draft_n, reply.timings?.draft_n_accepted);
+```
+
+You can also pass the draft Blob as `spec_draft_model` or use `w.loadModelFromUrl({ url: targetUrl, draftUrl }, options)`. The loader detects the recurrent DFlash tensors and selects the DSpark driver. The draft reads target states at layer visits 18, 30, 42 and 48. It proposes tokens greedily and the target verifies them with the requested sampler.
+
+Leave `spec_draft_p_min` at zero. This head has no confidence output. The default limit is three proposals per step. Use `spec_draft_n_max` from 1 to 7 to change it. With `n_gpu_layers: 0` the draft stays on the main CPU worker by default.
+
+Compare `draft_n_accepted` with `draft_n` and check `predicted_per_second` on your own prompts. A draft can speed up repetitive text and code. Low acceptance or slow batch verification can make it slower than the target alone.
+
 ## Images
 
 Load the main file and one of `mmproj-Q8_0.gguf` or `mmproj-BF16.gguf` together. Both projectors were tested in Chrome with WebGPU and a 640 by 640 PNG. The following example uses three local File objects for the main model, the projector and the image.
@@ -67,5 +90,3 @@ const reply = await w.createChatCompletion({
 The loader detects `inkling2_loop` with `nf_table`. It maps the original single file to virtual GGUF shards and keeps the matrix data compressed. It expands two small trellis codebooks and inverts the output row permutation during loading. The private types are only for these in-memory shards.
 
 The graph uses 24 sets of weights across 48 layer visits. The kernels implement the signed Hadamard rotation, NF attention projections with optional rank-32 corrections, variable-rate trellis experts and the mixed output projection. See [the port license](../cpp/neutrino/LICENSE-neutrino2).
-
-Use the main file alone for text generation. The optional `neutrino-2-draft.gguf` recurrent draft is outside this implementation.
