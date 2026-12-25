@@ -2,6 +2,7 @@
 @group(0) @binding(2) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(3) var<uniform> p: Params;
 
+override codebook_bytes: u32;
 var<workgroup> sums: array<vec4i,64>;
 
 fn lookup(addr: u32) -> i32 {
@@ -17,12 +18,17 @@ fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) g: ve
     if(v>=p.count) { return; }
     let strip = group % (p.n/4u);
     let offset = v*(p.k+2u);
-    let base = scratch[offset+p.k];
+    var base = scratch[offset+p.k];
+    var cb = codebook_bytes;
+    if (codebook_bytes == 0u) {
+        cb = expertCodebook(base);
+        base = p.w + (base >> 2u);
+    }
     let lut = (base+1u)*4u;
-    let scales = (lut + p.cb + p.k*2u + p.k/8u)/4u;
-    let scalar = p.cb==16u;
+    let scales = (lut + cb + p.k*2u + p.k/8u)/4u;
+    let scalar = cb==16u;
     let width = select(64u,32u,scalar);
-    let step = select(select(16u,20u,p.cb==64u),24u,p.cb==128u);
+    let step = select(select(16u,20u,cb==64u),24u,cb==128u);
     let data = scales*4u + p.n*2u + strip*(p.k/width)*4u*step;
     var dots = vec4i(0);
     for(var j=lane; j<p.k/width*16u; j+=64u) {
@@ -36,20 +42,20 @@ fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) g: ve
             let b = byteAt(addr+r);
             var i = b&15u;
             var l = b>>4u;
-            if (p.cb==64u) {
+            if (cb==64u) {
                 let hi = weights[addr/4u+4u]>>r;
                 i |= (hi&1u)<<4u;
                 l |= ((hi>>16u)&1u)<<4u;
             }
-            if (p.cb==128u) {
+            if (cb==128u) {
                 let hi = byteAt(addr+16u+r%8u) >> ((r/8u)*2u);
                 i |= (hi&3u)<<4u;
                 l |= hi&48u;
             }
             dots[row] += x0*lookup(lut+i) + x1*lookup(lut+l);
             if (!scalar) {
-                dots[row] += bitcast<i32>(scratch[col+1u])*lookup(lut+p.cb/2u+i)
-                          + bitcast<i32>(scratch[col+33u])*lookup(lut+p.cb/2u+l);
+                dots[row] += bitcast<i32>(scratch[col+1u])*lookup(lut+cb/2u+i)
+                          + bitcast<i32>(scratch[col+33u])*lookup(lut+cb/2u+l);
             }
         }
     }

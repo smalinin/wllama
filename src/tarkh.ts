@@ -124,7 +124,7 @@ const dsparkLayers = [2, 8, 14, 20, 26];
 type Draft = 'draft-eagle3' | 'draft-dspark';
 type DraftPack = { file: Blob; spec: Draft };
 
-function metadata(tok: Tokenizer, draft?: Draft) {
+function metadata(tok: Tokenizer, draft?: Draft, large = false) {
   const eagle = draft === 'draft-eagle3',
     dspark = draft === 'draft-dspark';
   const tokens = new Array<string>(130560).fill('');
@@ -182,7 +182,7 @@ function metadata(tok: Tokenizer, draft?: Draft) {
       ? 'MiniCPM5-Tarkh-v2-DSpark'
       : eagle
         ? 'MiniCPM5-Tarkh-v2-EAGLE3'
-        : 'MiniCPM5-15B-A2.5B-Tarkh-v2'
+        : 'MiniCPM5-15B-A2.5B-Tarkh-v2' + (large ? '-L' : '')
   );
   str('general.type', 'model');
   const prefix = arch + '.';
@@ -604,6 +604,38 @@ export async function prepareTarkhFiles(blobs: Blob[], draft?: Blob | string) {
   return { files: converted ?? files, spec };
 }
 
+// Both expert projections have 2048 x 512 weights. GGML needs a fixed
+// tensor size, so pad once after all 160 variable-sized matrices.
+export function mixedExperts(
+  experts: { code: Tensor['code']; data: Layout }[]
+) {
+  check(experts.length === 160, 'expert count');
+  const index = new Uint32Array(experts.length);
+  const parts: Piece[] = [];
+  let offset = index.byteLength;
+  let hot = 0;
+  for (const [i, { code, data }] of experts.entries()) {
+    check(code === 'tvq2p5' || code === 'tvq4', 'v2-L expert format');
+    check(data.size % 4 === 0, 'expert alignment');
+    // Bit zero of the relative byte offset selects TVQ4.
+    index[i] = offset + Number(code === 'tvq4');
+    if (code === 'tvq4') hot++;
+    offset += data.size;
+    parts.push(...data.parts);
+  }
+  check(hot === 56 || hot === 80, 'v2-L expert mix');
+  const [type, block] = hot === 56 ? [140, 100] : [141, 108];
+  parts.unshift({
+    source: new Blob([index]),
+    offset: 0,
+    size: index.byteLength,
+  });
+  return {
+    type,
+    data: layout(parts, ((2048 * 512) / 256) * experts.length * block),
+  };
+}
+
 export async function prepareTarkh(
   blob: Blob,
   pack?: DraftPack
@@ -664,10 +696,12 @@ export async function prepareTarkh(
       cfg.routed_scaling_factor === 3.66 &&
       cfg.n_routed_experts === 160 &&
       cfg.num_experts_per_tok === 16 &&
-      cfg.use_gated_attention &&
-      h.tensors['model.layers.0.self_attn.q_proj.weight']?.code === 'tvq3',
-    'expected MiniCPM5-15B-A2.5B-Tarkh-v2 (not v2-L)'
+      cfg.use_gated_attention,
+    'expected MiniCPM5-15B-A2.5B'
   );
+  const dense = h.tensors['model.layers.0.self_attn.q_proj.weight']?.code;
+  check(dense === 'tvq3' || dense === 'tvq4', 'attention format');
+  const large = dense === 'tvq4';
   const weights: Weight[] = [];
   function tensor(name: string, kind: string, ...shape: number[]) {
     const t = h.tensors[name];
@@ -684,7 +718,13 @@ export async function prepareTarkh(
   const unitParts: Piece[] = [];
   const fromBlob = (source: Blob) =>
     layout([{ source, offset: 0, size: source.size }]);
-  function matrix(t: Tensor, first: number, rows: number, step = rows) {
+  function matrix(
+    t: Tensor,
+    first: number,
+    rows: number,
+    step = rows,
+    mixed = false
+  ) {
     const [n, k] = t.shape;
     check(
       Object.hasOwn(formats, t.code) &&
@@ -726,14 +766,14 @@ export async function prepareTarkh(
     // The four extra bytes per block reserve room for the matrix header.
     const size = (((n / step) * rows * k) / 256) * (block + 4);
 
-    return layout(parts, size);
+    return layout(parts, mixed ? undefined : size);
   }
   function linear(
     dst: string,
     src: string,
     n: number,
     k: number,
-    code: 'tvq3' | 'tvq4' = 'tvq3'
+    code: Tensor['code'] = dense
   ) {
     const t = tensor(src, 'tvq', n, k);
     check(t.code === code, src);
@@ -784,7 +824,7 @@ export async function prepareTarkh(
       2048
     );
     const q = tensor(src + 'self_attn.q_proj.weight', 'tvq', 8192, 2048);
-    check(q.code === 'tvq3', 'Q projection');
+    check(q.code === dense, 'Q projection');
     for (const [name, first] of [
       ['q', 0],
       ['gate', 128],
@@ -792,7 +832,7 @@ export async function prepareTarkh(
       weights.push({
         name: dst + 'attn_' + name + '.weight',
         shape: [2048, 4096],
-        type: formats.tvq3[0],
+        type: formats[dense][0],
         data: matrix(q, first, 128, 256),
       });
     }
@@ -829,21 +869,33 @@ export async function prepareTarkh(
       const down = p === 'down',
         k = down ? 512 : 2048,
         n = down ? 2048 : 512;
-      const parts: Piece[] = [];
-      let code: string | undefined;
+      const experts = [];
       for (let j = 0; j < 160; j++) {
         const name = src + 'mlp.experts.' + j + (down ? '.down' : '.gate_up');
         const t = tensor(name, 'tvq', down ? 2048 : 1024, k);
-        code ??= t.code;
-        check((code === 'tvq2' || code === 'tvq2p5') && t.code === code, name);
-        parts.push(...matrix(t, p === 'up' ? 512 : 0, n, t.shape[0]).parts);
+        experts.push({
+          code: t.code,
+          data: matrix(t, p === 'up' ? 512 : 0, n, t.shape[0], large),
+        });
       }
-      weights.push({
-        name: dst + 'ffn_' + p + '_exps.weight',
-        shape: [k, n, 160],
-        type: code === 'tvq2' ? formats.tvq2[0] : formats.tvq2p5[0],
-        data: layout(parts),
-      });
+      const name = dst + 'ffn_' + p + '_exps.weight';
+      const shape = [k, n, 160];
+      if (large) {
+        weights.push({ name, shape, ...mixedExperts(experts) });
+      } else {
+        const code = experts[0].code;
+        check(
+          (code === 'tvq2' || code === 'tvq2p5') &&
+            experts.every((e) => e.code === code),
+          name
+        );
+        weights.push({
+          name,
+          shape,
+          type: formats[code][0],
+          data: layout(experts.flatMap((e) => e.data.parts)),
+        });
+      }
     }
   }
   // Validate shared permutations once, before a kernel can use them as indices.
@@ -859,7 +911,7 @@ export async function prepareTarkh(
   const unitBlob = new Blob([new Float32Array(units)]);
   for (const p of unitParts) p.source = unitBlob;
   const tok = await json('tokenizer.json', 32 * 1024 ** 2);
-  const files = shards(weights, metadata(tok));
+  const files = shards(weights, metadata(tok, undefined, large));
   if (pack) {
     let draft: Weight[];
     if (pack.spec === 'draft-dspark') {

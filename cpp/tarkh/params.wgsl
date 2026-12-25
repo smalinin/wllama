@@ -7,6 +7,11 @@ struct Params {
 
 @group(0) @binding(0) var<storage, read> weights: array<u32>;
 
+// Mixed tensors store relative byte offsets with the TVQ4 flag in bit zero.
+fn expertCodebook(entry: u32) -> u32 {
+    return select(64u,16u,(entry & 1u) != 0u);
+}
+
 fn byteAt(addr: u32) -> u32 {
     return (weights[addr >> 2u] >> ((addr & 3u) * 8u)) & 255u;
 }

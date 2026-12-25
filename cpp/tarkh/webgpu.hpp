@@ -4,7 +4,8 @@
 static bool tvq_supports(const ggml_tensor * dst) {
     const auto * w = dst->src[0];
     const auto * x = dst->src[1];
-    return x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && x->nb[0] == 4 &&
+    return (!tvq_mixed(w->type) || (dst->op == GGML_OP_MUL_MAT_ID && w->ne[2] == 160)) &&
+           x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && x->nb[0] == 4 &&
            dst->nb[0] == 4 && dst->ne[3] == 1 && w->ne[0] <= 8192 && w->ne[1] % 4 == 0 &&
            (dst->op != GGML_OP_MUL_MAT_ID || dst->src[2]->nb[0] == 4);
 }
@@ -16,7 +17,15 @@ static webgpu_encoded_op tvq_encode(webgpu_context & ctx, ggml_tensor * dst) {
     auto & gpu = *ctx->global_ctx;
     if (!gpu.tvq_rotate.pipeline) {
         gpu.tvq_rotate = ggml_webgpu_create_pipeline(gpu.device, tvq_rotate_src, "tvq_rotate");
-        gpu.tvq_matmul = ggml_webgpu_create_pipeline(gpu.device, tvq_matmul_src, "tvq_matmul");
+    }
+    const bool mixed = tvq_mixed(w->type);
+    const uint32_t cb = mixed ? 0 : tvq_codebook_bytes(w->type);
+    auto & matmul = mixed ? gpu.tvq_mixed_matmul : gpu.tvq_matmul[w->type - WLLAMA_TVQ2];
+    if (!matmul.pipeline) {
+        std::vector<wgpu::ConstantEntry> constants(1);
+        constants[0].key = "codebook_bytes";
+        constants[0].value = cb;
+        matmul = ggml_webgpu_create_pipeline(gpu.device, tvq_matmul_src, "tvq_matmul", constants);
     }
     const uint32_t count = dst->ne[1] * dst->ne[2];
     const uint32_t k = w->ne[0], n = w->ne[1];
@@ -40,7 +49,7 @@ static webgpu_encoded_op tvq_encode(webgpu_context & ctx, ggml_tensor * dst) {
                                           uint32_t(dst->nb[1] / 4),
                                           uint32_t(dst->nb[2] / 4),
                                           ids ? uint32_t(w->nb[2] / 4) : 0,
-                                          uint32_t(tvq_codebook_bytes(w->type))};
+                                          cb};
     const auto weight = ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, w);
     const auto limit = gpu.capabilities.limits.maxComputeWorkgroupsPerDimension;
     uint32_t ax, ay, bx, by;
@@ -53,7 +62,7 @@ static webgpu_encoded_op tvq_encode(webgpu_context & ctx, ggml_tensor * dst) {
                                                 ggml_webgpu_make_tensor_bind_group_entry(ctx, 2, ids ? ids : x),
                                                 ggml_webgpu_make_bind_group_entry(3, gpu.tvq_scratch, 0, bytes)},
                                                {ax, ay}},
-                                              {gpu.tvq_matmul,
+                                              {matmul,
                                                params,
                                                {weight, ggml_webgpu_make_bind_group_entry(1, gpu.tvq_scratch, 0, bytes),
                                                 ggml_webgpu_make_tensor_bind_group_entry(ctx, 2, dst)},

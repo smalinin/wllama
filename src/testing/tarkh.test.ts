@@ -5,6 +5,7 @@ import {
   unpackQ4,
   dsparkWeights,
   gatherTvq4,
+  mixedExperts,
   eagleWeights,
   prepareTarkhFiles,
   embedQ8,
@@ -53,41 +54,88 @@ test('embeddings keep their signed values and row scale across Q8_0 blocks', asy
   }
 });
 
-test('rejects the v2-L attention layout before loading embedding data', async () => {
-  const config = JSON.stringify({
-    model_type: 'minicpm5_moe',
-    num_hidden_layers: 28,
-    hidden_size: 2048,
-    num_attention_heads: 32,
-    num_key_value_heads: 2,
-    head_dim: 128,
-    rope_theta: 5000000,
-    rms_norm_eps: 1e-6,
-    max_position_embeddings: 524288,
-    vocab_size: 130560,
-    intermediate_size: 8192,
-    moe_intermediate_size: 512,
-    first_k_dense_replace: 1,
-    n_shared_experts: 1,
-    routed_scaling_factor: 3.66,
-    n_routed_experts: 160,
-    num_experts_per_tok: 16,
-    use_gated_attention: true,
-  });
-  const header = JSON.stringify({
-    format: 'tarkh',
-    version: 1,
-    model_type: 'minicpm5_moe',
-    files: { 'config.json': { offset: 0, nbytes: config.length } },
-    tensors: { 'model.layers.0.self_attn.q_proj.weight': { code: 'tvq4' } },
-  }).padEnd(1008);
-  const model = new Blob([
-    'TARKH001',
-    new BigUint64Array([1008n]),
-    header,
-    config,
-  ]);
-  await expect(prepareTarkh(model)).rejects.toThrow('not v2-L');
+test.each(['tvq3', 'tvq4', 'tvq2'])(
+  'checks %s attention before reading embedding data',
+  async (code) => {
+    const config = JSON.stringify({
+      model_type: 'minicpm5_moe',
+      num_hidden_layers: 28,
+      hidden_size: 2048,
+      num_attention_heads: 32,
+      num_key_value_heads: 2,
+      head_dim: 128,
+      rope_theta: 5000000,
+      rms_norm_eps: 1e-6,
+      max_position_embeddings: 524288,
+      vocab_size: 130560,
+      intermediate_size: 8192,
+      moe_intermediate_size: 512,
+      first_k_dense_replace: 1,
+      n_shared_experts: 1,
+      routed_scaling_factor: 3.66,
+      n_routed_experts: 160,
+      num_experts_per_tok: 16,
+      use_gated_attention: true,
+    });
+    const header = JSON.stringify({
+      format: 'tarkh',
+      version: 1,
+      model_type: 'minicpm5_moe',
+      files: { 'config.json': { offset: 0, nbytes: config.length } },
+      tensors: { 'model.layers.0.self_attn.q_proj.weight': { code } },
+    }).padEnd(1008);
+    const model = new Blob([
+      'TARKH001',
+      new BigUint64Array([1008n]),
+      header,
+      config,
+    ]);
+    await expect(prepareTarkh(model)).rejects.toThrow(
+      code === 'tvq2' ? 'attention format' : 'model.embed_tokens.weight'
+    );
+  }
+);
+
+function expert(code: 'tvq2p5' | 'tvq4' | 'tvq3', id: number) {
+  const size = code === 'tvq4' ? 12 : 8;
+  const source = new Blob([new Uint8Array(size).fill(id)]);
+  return { code, data: { size, parts: [{ source, offset: 0, size }] } };
+}
+
+test.each([
+  [56, 140, 100],
+  [80, 141, 108],
+])('indexes %i interleaved TVQ4 experts in v2-L', async (hot, type, block) => {
+  const experts = Array.from({ length: 160 }, (_, i) =>
+    expert(i % 2 && i < hot * 2 ? 'tvq4' : 'tvq2p5', i)
+  );
+  const result = mixedExperts(experts);
+  expect(result.type).toBe(type);
+  const file = virtualShard('mixed', result.data.parts);
+  expect(file.size).toBe(4096 * 160 * block);
+  const index = new Uint32Array(await file.slice(0, 640).arrayBuffer());
+  let offset = 640;
+  for (let i = 0; i < 160; i++) {
+    expect(index[i]).toBe(offset + Number(experts[i].code === 'tvq4'));
+    offset += experts[i].data.size;
+  }
+  const bytes = new Uint8Array(await file.slice(640, offset + 4).arrayBuffer());
+  expect(bytes).toEqual(
+    new Uint8Array([
+      ...experts.flatMap(({ data }, i) => Array(data.size).fill(i)),
+      0,
+      0,
+      0,
+      0,
+    ])
+  );
+});
+
+test('rejects unknown expert codes and unsupported v2-L mixtures', () => {
+  const experts = Array.from({ length: 160 }, (_, i) => expert('tvq2p5', i));
+  expect(() => mixedExperts(experts)).toThrow('expert mix');
+  experts[33] = expert('tvq3', 33);
+  expect(() => mixedExperts(experts)).toThrow('expert format');
 });
 
 test('ordinary GGUF still loads and generates after format detection', async () => {

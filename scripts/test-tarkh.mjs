@@ -1,4 +1,4 @@
-// Run after npm run build. Supply the v2 checkpoint as the first argument.
+// Run after npm run build. Supply the v2 or v2-L checkpoint as the first argument.
 import { chromium } from 'playwright';
 import { strict as assert } from 'node:assert';
 import { resolve } from 'node:path';

@@ -1,8 +1,15 @@
-# MiniCPM5 Tarkh-v2 in Chrome and Firefox
+# MiniCPM5 Tarkh-v2 and v2-L in Chrome and Firefox
 
-This build accepts one MiniCPM5-15B-A2.5B-Tarkh-v2.tarkh file (4,342,055,296 bytes).
+Choose one local model for WebGPU or WASM CPU.
+
+| File | Bytes | Attention and dense layers | Routed experts |
+| --- | ---: | --- | --- |
+| `MiniCPM5-15B-A2.5B-Tarkh-v2.tarkh` | 4,342,055,296 | TVQ3 | TVQ2 or TVQ2.5 per layer |
+| `MiniCPM5-15B-A2.5B-Tarkh-v2-L.tarkh` | 6,068,018,048 | TVQ4 | TVQ2.5 and TVQ4 within each layer |
+
+The loader reads tensor formats from the manifest. Both files work without conversion.
 Use the JavaScript and WASM from the same local build. The published 4.1.0 WASM lacks the TVQ kernels.
-This adapter does not support the v2-L layout or tool calls.
+The adapter does not support tool calls. The optional draft examples below were tested with v2 only.
 
 ## Try it
 
@@ -115,6 +122,7 @@ A build-time change in eagle3.cpp recognizes the extra projection and RMSNorm be
 
 ```sh
 node scripts/test-tarkh.mjs /path/to/MiniCPM5-15B-A2.5B-Tarkh-v2.tarkh both
+node scripts/test-tarkh.mjs /path/to/MiniCPM5-15B-A2.5B-Tarkh-v2-L.tarkh both
 node scripts/test-tarkh.mjs /path/to/MiniCPM5-15B-A2.5B-Tarkh-v2.tarkh both /path/to/minicpm5-15b-dspark-tarkh-q4-hot16k.dspk 2
 node scripts/test-tarkh.mjs /path/to/MiniCPM5-15B-A2.5B-Tarkh-v2.tarkh both /path/to/minicpm5-15b-eagle3-tarkh-v2.pack
 ```
@@ -136,12 +144,22 @@ The loader separates Q and gate per head, splits gate_up, and groups 160 experts
 Embedding bytes are rebased to signed Q8_0 and the original scale is repeated across blocks.
 The file contains no chat template, so the loader supplies a plain-text MiniCPM5 template.
 
-Private type ids 136 through 139 are local to this build. Never persist these views as standard GGUF.
+Private type ids 136 through 141 are local to this build. Never persist these views as standard GGUF.
 Each matrix stores an FP32 unit, signed codebook, U16 permutation, sign bits, FP16 row scales,
-packed strips of four rows and zero padding. Four extra bytes per 256 weights cover the header
-and give experts a fixed stride. Only selected experts are evaluated.
+and packed strips of four rows. Uniform tensors reserve four extra bytes per 256 weights
+for matrix headers and padding. Their experts have a fixed stride.
+
+In v2-L, each routed projection starts with 160 little-endian U32 byte offsets relative to the tensor.
+Bit zero marks a TVQ4 expert. Clear it to locate the matrix. The other experts use TVQ2.5.
+Only the end of the tensor has padding. Type 140 reserves 100 bytes per 256 weights for layers
+with 56 TVQ4 experts. Type 141 reserves 108 bytes for layers with 80 TVQ4 experts.
+Both backends use the original expert IDs and evaluate only the selected experts.
+
 The SIMD and WGSL kernels rotate the input in blocks of 256 and quantize activations to INT8.
 Model weights stay in TVQ2, TVQ2.5, TVQ3 or TVQ4 throughout inference.
+WebGPU uses four radix-4 Hadamard stages per block. Each of the 64 lanes processes four values.
+WebGPU caches one matrix multiplication pipeline per uniform format with a fixed codebook size.
+The mixed pipeline reads the format of the selected expert from the index.
 
 cpp/tarkh/patch.cmake adapts five source files in the build directory.
 Recheck the private ids, the insertion points and the two backend tests when updating llama.cpp.

@@ -21,6 +21,8 @@ ${needle}
     [WLLAMA_TVQ2]  = { .type_name = \"tvq2\",   .blck_size = 256, .type_size = 68,  .is_quantized = true },
     [WLLAMA_TVQ25] = { .type_name = \"tvq2p5\", .blck_size = 256, .type_size = 84,  .is_quantized = true },
     [WLLAMA_TVQ3]  = { .type_name = \"tvq3\",   .blck_size = 256, .type_size = 100, .is_quantized = true },
+    [WLLAMA_TVQ_MIX56] = { .type_name = \"tvq_mix56\", .blck_size = 256, .type_size = 100, .is_quantized = true },
+    [WLLAMA_TVQ_MIX80] = { .type_name = \"tvq_mix80\", .blck_size = 256, .type_size = 108, .is_quantized = true },
     [WLLAMA_TVQ4]  = { .type_name = \"tvq4\",   .blck_size = 256, .type_size = 132, .is_quantized = true },")
     elseif(name STREQUAL "eagle3.cpp")
         # Tarkh fuses normalized hidden and token inputs before the attention projections.
@@ -60,7 +62,7 @@ ${needle}
     elseif(target STREQUAL "ggml-webgpu")
         set(needle "webgpu_pipeline memset_pipeline;")
         tvq_replace("${needle}" "${needle}
-    webgpu_pipeline tvq_rotate, tvq_matmul;
+    webgpu_pipeline tvq_rotate, tvq_matmul[4], tvq_mixed_matmul;
     wgpu::Buffer tvq_scratch;
     uint32_t tvq_dispatches = 0;")
         set(needle "static std::optional<webgpu_encoded_op> ggml_webgpu_encode(")

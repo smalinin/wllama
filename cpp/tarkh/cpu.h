@@ -82,13 +82,11 @@ static inline int tvq_row(const uint8_t * p, const uint8_t * table, const int8_t
 static void tvq_forward(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
     const struct ggml_tensor *w = dst->src[0], *x = dst->src[1];
     const struct ggml_tensor * ids = dst->op == GGML_OP_MUL_MAT_ID ? dst->src[2] : NULL;
-    const int k = w->ne[0], n = w->ne[1], type = w->type;
-    const int cb = tvq_codebook_bytes(type);
-    const int step = type == WLLAMA_TVQ25 ? 20 : type == WLLAMA_TVQ3 ? 24 : 16;
-    const size_t strip = k / 256 * (ggml_type_size(w->type) - 4) * 4;
+    const int k = w->ne[0], n = w->ne[1];
+    const bool mixed = tvq_mixed(w->type);
+    GGML_ASSERT(!mixed || (ids && w->ne[2] == 160));
     GGML_ASSERT(x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && k <= 8192 && k % 256 == 0);
     GGML_ASSERT(n % 4 == 0 && ggml_is_contiguous(w) && dst->ne[3] == 1 && x->nb[0] == 4);
-    GGML_ASSERT(4 + cb + 2 * k + k / 8 + 2 * n + strip * (n / 4) <= w->nb[2]);
     int8_t q[8192];
     int count = dst->ne[1] * dst->ne[2];
     // Split long output projections across threads and small MoE projections across slots.
@@ -97,7 +95,21 @@ static void tvq_forward(const struct ggml_compute_params * params, struct ggml_t
         int slot = task / chunks % dst->ne[1], tok = task / chunks / dst->ne[1];
         int e = ids ? *(const int32_t *)((const char *)ids->data + slot * ids->nb[0] + tok * ids->nb[1]) : 0;
         GGML_ASSERT(e >= 0 && e < w->ne[2]);
-        const uint8_t * base = (const uint8_t *)w->data + e * w->nb[2];
+        int type = w->type;
+        size_t offset = e * w->nb[2];
+        if (mixed) {
+            // The low bit of each byte offset selects TVQ4 instead of TVQ2.5.
+            const uint32_t entry = ((const uint32_t *)w->data)[e];
+            type = (entry & 1u) ? WLLAMA_TVQ4 : WLLAMA_TVQ25;
+            offset = entry & ~1u;
+            GGML_ASSERT(offset % 4 == 0 && offset >= w->ne[2] * sizeof(uint32_t));
+        }
+        const int cb = tvq_codebook_bytes(type);
+        const int step = type == WLLAMA_TVQ25 ? 20 : type == WLLAMA_TVQ3 ? 24 : 16;
+        const size_t strip = k / (type == WLLAMA_TVQ4 ? 32 : 64) * step * 4;
+        const size_t bytes = 4 + cb + 2 * k + k / 8 + 2 * n + strip * (n / 4);
+        GGML_ASSERT(mixed ? (offset <= w->nb[3] && bytes <= w->nb[3] - offset) : bytes <= w->nb[2]);
+        const uint8_t * base = (const uint8_t *)w->data + offset;
         const uint8_t * table = base + 4;
         const uint16_t * perm = (const uint16_t *)(table + cb);
         const uint8_t * signs = (const uint8_t *)(perm + k);
