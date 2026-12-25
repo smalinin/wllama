@@ -1,3 +1,4 @@
+import { prepareTarkhFiles } from './tarkh';
 import { GGUF_SPLIT_CONFIG } from './gguf-split';
 import {
   ProxyToWorker,
@@ -690,9 +691,29 @@ export class Wllama {
     const loraBlobs = loraEntries.flatMap((a) => (a.blob ? [a.blob] : []));
     let modelFiles: Awaited<ReturnType<typeof prepareBlobs>>;
     try {
-      modelFiles = await prepareBlobs(
+      const { files, spec } = await prepareTarkhFiles(
         blobs,
-        params.spec_draft_model instanceof Blob
+        params.spec_draft_model
+      );
+      if (spec) {
+        if (params.spec_type != null && params.spec_type !== spec) {
+          throw new Error('Tarkh draft requires ' + spec);
+        }
+        const dspark = spec === 'draft-dspark';
+        // Keep the draft on the main CPU worker when the target spans RPC workers.
+        params = {
+          ...params,
+          spec_type: spec,
+          spec_draft_n_max:
+            params.spec_draft_n_max ??
+            Math.max(dspark ? 2 : 1, params.spec_draft_n_min ?? 0),
+        };
+        if (dspark) params.spec_draft_p_min ??= 0.4;
+        if (params.n_gpu_layers === 0) params.spec_draft_ngl ??= 0;
+      }
+      modelFiles = await prepareBlobs(
+        files,
+        !spec && params.spec_draft_model instanceof Blob
           ? params.spec_draft_model
           : undefined,
         loraBlobs

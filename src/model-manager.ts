@@ -346,7 +346,7 @@ export class ModelManager {
   /**
    * Download a model from the given URL.
    *
-   * The URL must end with `.gguf`
+   * The URL must end with `.gguf` or `.tarkh`
    */
   async downloadModel(
     sourceOrURL: ModelSource | string,
@@ -355,9 +355,9 @@ export class ModelManager {
     const source: ModelSource = isString(sourceOrURL)
       ? { url: sourceOrURL as string }
       : (sourceOrURL as ModelSource);
-    if (!isValidGgufFile(source.url)) {
+    if (!isValidGgufFile(source.url) && !/\.tarkh(?:\?.*)?$/i.test(source.url)) {
       throw new WllamaError(
-        `Invalid model URL: ${source.url}; URL must ends with ".gguf"`,
+        `Invalid model URL: ${source.url}; expected .gguf or .tarkh`,
         'download_error'
       );
     }

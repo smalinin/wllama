@@ -81,6 +81,7 @@ add_compile_options(${WLLAMA_COMPILE_OPTIONS})
 add_link_options(${WLLAMA_LINK_OPTIONS})
 
 add_subdirectory(llama.cpp)
+include(cpp/tarkh/patch.cmake)
 
 # rpc workers: ggml-rpc talks to the wasm instances of other workers (cpp/wllama-rpc-transport.cpp), not to TCP sockets
 if (TARGET ggml-rpc)

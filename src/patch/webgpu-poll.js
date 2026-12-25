@@ -9,6 +9,26 @@
     return;
   }
 
+  const linux =
+    /Linux/.test(navigator.platform) && !/Android/.test(navigator.userAgent);
+
+  // Flush large uploads before Firefox runs out of Vulkan staging memory.
+  function batchUploads(queue) {
+    const { writeBuffer, submit } = queue;
+    let pending = 0;
+    queue.submit = function (commands) {
+      submit.call(this, commands);
+      pending = 0;
+    };
+    queue.writeBuffer = function (buffer, offset, data, start = 0, size) {
+      writeBuffer.apply(this, arguments);
+      const stride = data.BYTES_PER_ELEMENT || 1;
+      pending +=
+        size == null ? data.byteLength - start * stride : size * stride;
+      if (pending >= 8 * 1024 * 1024) this.submit([]);
+    };
+  }
+
   let device = null;
   let gpuCanvas = null;
   let gpuCtx = null;
@@ -17,6 +37,7 @@
   const requestDevice = GPUAdapter.prototype.requestDevice;
   GPUAdapter.prototype.requestDevice = async function (...args) {
     device = await requestDevice.apply(this, args);
+    if (linux) batchUploads(device.queue);
     return device;
   };
 
@@ -30,7 +51,10 @@
         gpuCtx = gpuCanvas.getContext('webgpu');
         gpuCtx.configure({
           device,
-          format: navigator.gpu.getPreferredCanvasFormat(),
+          // On Linux the BGRA shared texture can hang during readback.
+          format: linux
+            ? 'rgba8unorm'
+            : navigator.gpu.getPreferredCanvasFormat(),
           alphaMode: 'opaque',
         });
         ctx2d = new OffscreenCanvas(1, 1).getContext('2d');

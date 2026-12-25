@@ -1,0 +1,241 @@
+import { Wllama } from '../wllama';
+import { makeFakeModel } from './fake-gguf';
+import { expect, test } from 'vitest';
+import {
+  unpackQ4,
+  dsparkWeights,
+  gatherTvq4,
+  eagleWeights,
+  prepareTarkhFiles,
+  embedQ8,
+  prepareTarkh,
+  virtualShard,
+} from '../tarkh';
+
+test('leaves GGUF alone and rejects invalid Tarkh headers before reading weights', async () => {
+  expect(await prepareTarkh(new Blob(['GGUF']))).toBeNull();
+  await expect(prepareTarkh(new Blob(['TARKH002']))).rejects.toThrow('magic');
+  await expect(
+    prepareTarkh(new Blob(['TARKH001', new Uint8Array(8)]))
+  ).rejects.toThrow('header length');
+});
+
+test('maps reordered ranges, repeated data and zero padding across a 4 GiB file offset', async () => {
+  const offset = 2 ** 32 + 3;
+  const source = {
+    slice(start: number, end: number) {
+      expect(start).toBeGreaterThanOrEqual(offset);
+      return new Blob([
+        Uint8Array.from({ length: end - start }, (_, i) => start - offset + i),
+      ]);
+    },
+  } as Blob;
+  const shard = virtualShard('example', [
+    { source, offset: offset + 5, size: 4 },
+    { size: 3, offset: 0 },
+    { source, offset, size: 2 },
+    { source, offset: offset + 6, size: 2 },
+  ]);
+  expect(shard.size).toBe(11);
+  const bytes = new Uint8Array(await shard.slice(1, 10).arrayBuffer());
+  expect([...bytes]).toEqual([6, 7, 8, 0, 0, 0, 0, 1, 6]);
+});
+
+test('embeddings keep their signed values and row scale across Q8_0 blocks', async () => {
+  const values = Uint8Array.from({ length: 128 }, (_, i) => i * 2);
+  const scales = new Uint16Array([0x3c00, 0x4000]);
+  const result = await embedQ8(new Blob([values]), new Blob([scales]), 64);
+  const bytes = new DataView(await result.arrayBuffer());
+  for (let i = 0; i < 128; i++) {
+    const pos = Math.floor(i / 32) * 34;
+    expect(bytes.getUint16(pos, true)).toBe(scales[Math.floor(i / 64)]);
+    expect(bytes.getInt8(pos + 2 + (i % 32))).toBe(values[i] - 128);
+  }
+});
+
+test('rejects the v2-L attention layout before loading embedding data', async () => {
+  const config = JSON.stringify({
+    model_type: 'minicpm5_moe',
+    num_hidden_layers: 28,
+    hidden_size: 2048,
+    num_attention_heads: 32,
+    num_key_value_heads: 2,
+    head_dim: 128,
+    rope_theta: 5000000,
+    rms_norm_eps: 1e-6,
+    max_position_embeddings: 524288,
+    vocab_size: 130560,
+    intermediate_size: 8192,
+    moe_intermediate_size: 512,
+    first_k_dense_replace: 1,
+    n_shared_experts: 1,
+    routed_scaling_factor: 3.66,
+    n_routed_experts: 160,
+    num_experts_per_tok: 16,
+    use_gated_attention: true,
+  });
+  const header = JSON.stringify({
+    format: 'tarkh',
+    version: 1,
+    model_type: 'minicpm5_moe',
+    files: { 'config.json': { offset: 0, nbytes: config.length } },
+    tensors: { 'model.layers.0.self_attn.q_proj.weight': { code: 'tvq4' } },
+  }).padEnd(1008);
+  const model = new Blob([
+    'TARKH001',
+    new BigUint64Array([1008n]),
+    header,
+    config,
+  ]);
+  await expect(prepareTarkh(model)).rejects.toThrow('not v2-L');
+});
+
+test('ordinary GGUF still loads and generates after format detection', async () => {
+  const model = makeFakeModel({
+    nEmbd: 64,
+    nLayer: 2,
+    nHead: 4,
+    nFf: 128,
+    shardSize: 1048576,
+  });
+  const w = new Wllama(
+    { default: '/src/wasm/wllama.wasm' },
+    { suppressNativeLog: true }
+  );
+  try {
+    await w.loadModel(model, { n_gpu_layers: 0, n_threads: 2, n_ctx: 128 });
+    const result = await w.createCompletion({
+      prompt: 'Hello',
+      temperature: 0,
+      max_tokens: 2,
+    });
+    expect(result.usage.completion_tokens).toBeGreaterThan(0);
+  } finally {
+    await w.exit();
+  }
+});
+
+test('unpacks four Q4 rows with two blocks per row', () => {
+  const tile = Uint8Array.from({ length: 144 }, (_, i) => i);
+  const bytes = unpackQ4(tile, 64, true, false);
+  for (let lane = 0; lane < 4; lane++) {
+    for (let b = 0; b < 2; b++) {
+      const start = 72 * b,
+        pos = (2 * lane + b) * 18;
+      expect([...bytes.slice(pos, pos + 18)]).toEqual([
+        start + 2 * lane,
+        start + 2 * lane + 1,
+        ...tile.slice(start + 8 + lane * 16, start + 24 + lane * 16),
+      ]);
+    }
+  }
+});
+
+test('maps NeoX pairs to adjacent Q4 rows within each head', () => {
+  const rows = Uint8Array.from({ length: 256 * 18 }, (_, i) =>
+    Math.floor(i / 18)
+  );
+  const bytes = unpackQ4(rows, 32, false, true);
+  for (let i = 0; i < 256; i += 2) {
+    const row = (i < 128 ? 0 : 128) + (i % 128) / 2;
+    expect(bytes[i * 18]).toBe(row);
+    expect(bytes[i * 18 + 18]).toBe(row + 64);
+  }
+});
+
+test('rejects invalid EAGLE-3 combinations before worker startup', async () => {
+  const pack = new Blob(['QE3Q4001']);
+  const other = new Blob(['GGUF']);
+  await expect(prepareTarkhFiles([pack])).rejects.toThrow('requires one');
+  await expect(prepareTarkhFiles([other, pack])).rejects.toThrow(
+    'requires MiniCPM5'
+  );
+  await expect(prepareTarkhFiles([other, pack], pack)).rejects.toThrow(
+    'multiple draft'
+  );
+  await expect(eagleWeights(pack)).rejects.toThrow('magic');
+  await expect(
+    eagleWeights(new Blob([pack, new Uint8Array(56)]))
+  ).rejects.toThrow('header');
+});
+
+test('checks the EAGLE-3 size, packing footer and shortlist before reading matrices', async () => {
+  const header = new Blob([
+    'QE3Q4001',
+    new Uint32Array([1, 2048, 16, 2, 128, 1024, 8192, 3]),
+    new Float32Array([5000000, 1e-6]),
+    new Uint32Array([1, 13, 25, 1]),
+  ]);
+  const ids = Uint32Array.from({ length: 8192 }, (_, i) => i);
+  const pack = (size: number) =>
+    ({
+      size,
+      slice: (a: number, b?: number) => {
+        if (a === 0) return header;
+        if (a === 64) return new Blob([ids]);
+        if (a === 30154816) return new Blob([new Uint8Array(32)]);
+        throw new Error('unexpected matrix read ' + b);
+      },
+    }) as Blob;
+  await expect(eagleWeights(header)).rejects.toThrow('file size');
+  await expect(eagleWeights(pack(30154848))).rejects.toThrow('footer');
+  ids[5] = 4;
+  await expect(eagleWeights(pack(30154816))).rejects.toThrow('token map');
+  ids[5] = 130560;
+  await expect(eagleWeights(pack(30154816))).rejects.toThrow('token map');
+});
+
+test('DSpark selects TVQ4 rows across groups and retains both blocks', () => {
+  const packed = new Uint8Array(8 * 32);
+  for (let i = 0; i < 16; i++) packed.fill(i, i * 16, i * 16 + 16);
+  const out = gatherTvq4(packed, Uint32Array.of(7, 0, 4, 2), 64);
+  expect([...out]).toEqual(
+    [11, 0, 8, 2, 15, 4, 12, 6].flatMap((i) => Array(16).fill(i))
+  );
+});
+
+test('requires a single matching DSpark sidecar and target', async () => {
+  const ds = new Blob(['DSPK0001']);
+  const target = new Blob(['TARKH001']);
+  await expect(prepareTarkhFiles([ds])).rejects.toThrow('requires one');
+  await expect(prepareTarkhFiles([new Blob(['GGUF'])], ds)).rejects.toThrow(
+    'requires MiniCPM5'
+  );
+  await expect(
+    prepareTarkhFiles([target, ds, new Blob(['QE3Q4001'])])
+  ).rejects.toThrow('multiple draft');
+  await expect(
+    prepareTarkhFiles([target, new File(['bad'], 'bad.dspk')])
+  ).rejects.toThrow('DSpark magic');
+});
+
+test('checks DSPK0001 before unpacking weights', async () => {
+  const header = new Blob([
+    'DSPK0001',
+    new Uint32Array([
+      5, 2048, 8192, 32, 2, 128, 7, 5, 130560, 1, 256, 5, 16384,
+    ]),
+    new Float32Array([5000000, 1e-6]),
+    new Uint32Array([2, 8, 14, 20, 26]),
+  ]);
+  await expect(dsparkWeights(header.slice(0, 86))).rejects.toThrow('magic');
+  await expect(
+    dsparkWeights(new Blob([header.slice(0, 84), new Uint32Array([28])]))
+  ).rejects.toThrow('header');
+  await expect(dsparkWeights(header)).rejects.toThrow('file size');
+  const ids = Uint32Array.from({ length: 16384 }, (_, i) => i);
+  const mock = () => {
+    const data = new Blob([
+      header,
+      ids,
+      new Uint8Array(2 * 2048 * 4),
+      new Uint32Array([2048, 10239]),
+    ]);
+    return { size: 274692476, slice: data.slice.bind(data) } as Blob;
+  };
+  await expect(dsparkWeights(mock())).rejects.toThrow('DSpark fc');
+  ids[10] = 130560;
+  await expect(dsparkWeights(mock())).rejects.toThrow('token map');
+  ids[10] = 9;
+  await expect(dsparkWeights(mock())).rejects.toThrow('token map');
+});

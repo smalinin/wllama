@@ -24,8 +24,12 @@
 
   <h2>Completions</h2>
   <button id="btn_start_cmpl">Load test model</button> Test model: <span id="cmpl_model"></span><br/>
-  <label for="btn_pick_file">Or, pick a local gguf file(s):</label>
-  <input type="file" id="btn_pick_file" name="btn_pick_file" accept=".gguf" multiple><br><br>
+  <label for="btn_pick_file">Or, pick local GGUF files or MiniCPM5 Tarkh-v2 with an optional DSpark .dspk or EAGLE-3 .pack</label>
+  <input type="file" id="btn_pick_file" name="btn_pick_file" accept=".gguf,.tarkh,.pack,.dspk" multiple>
+  <select id="device" aria-label="Local model device">
+    <option value="999">WebGPU (automatic fallback)</option>
+    <option value="0">WASM CPU</option>
+  </select><br><br>
   Prompt: <input id="input_prompt" value="Once upon a time," /><br/>
   Number of tokens: <input id="input_n_predict" value="50" type="number" /><br/>
   <button id="btn_run_cmpl">Run completions</button>
@@ -73,7 +77,15 @@
         if (files.length === 0) return;
         elemBtnStartCmpl.disabled = true;
         elemBtnPickFile.disabled = true;
-        await startCompletions(null, files);
+        elemOutputCmpl.textContent = 'Loading model...';
+        try {
+          await startCompletions(null, files);
+          elemOutputCmpl.textContent = 'Ready';
+        } catch (error) {
+          elemOutputCmpl.textContent = error.message;
+          elemBtnPickFile.value = '';
+          elemBtnPickFile.disabled = elemBtnStartCmpl.disabled = false;
+        }
       };
       elemBtnStartEmbd.onclick = async () => {
         elemBtnStartEmbd.disabled = true;
@@ -98,7 +110,9 @@
       }
 
       if (files) {
-        await wllama.loadModel(files);
+        const device = document.getElementById('device');
+        await wllama.loadModel(Array.from(files), { n_gpu_layers: Number(device.value) });
+        device.disabled = true;
       } else {
         await wllama.loadModelFromUrl(modelUrl);
       }

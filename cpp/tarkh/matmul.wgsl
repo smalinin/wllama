@@ -1,0 +1,68 @@
+@group(0) @binding(1) var<storage, read> scratch: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+var<workgroup> sums: array<vec4i,64>;
+
+fn lookup(addr: u32) -> i32 {
+    return i32(byteAt(addr)<<24u)>>24u;
+}
+
+// A strip holds four rows. Each lane unpacks two indices from one byte.
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) g: vec3u,
+        @builtin(num_workgroups) grid: vec3u) {
+    let group = g.x + grid.x*g.y;
+    let v = group / (p.n/4u);
+    if(v>=p.count) { return; }
+    let strip = group % (p.n/4u);
+    let offset = v*(p.k+2u);
+    let base = scratch[offset+p.k];
+    let lut = (base+1u)*4u;
+    let scales = (lut + p.cb + p.k*2u + p.k/8u)/4u;
+    let scalar = p.cb==16u;
+    let width = select(64u,32u,scalar);
+    let step = select(select(16u,20u,p.cb==64u),24u,p.cb==128u);
+    let data = scales*4u + p.n*2u + strip*(p.k/width)*4u*step;
+    var dots = vec4i(0);
+    for(var j=lane; j<p.k/width*16u; j+=64u) {
+        let blk = j/16u;
+        let r = j%16u;
+        let col = offset + blk*width + select(r*2u,r,scalar);
+        let x0 = bitcast<i32>(scratch[col]);
+        let x1 = bitcast<i32>(scratch[col+width/2u]);
+        for(var row=0u; row<4u; row++) {
+            let addr = data + (blk*4u + row)*step;
+            let b = byteAt(addr+r);
+            var i = b&15u;
+            var l = b>>4u;
+            if (p.cb==64u) {
+                let hi = weights[addr/4u+4u]>>r;
+                i |= (hi&1u)<<4u;
+                l |= ((hi>>16u)&1u)<<4u;
+            }
+            if (p.cb==128u) {
+                let hi = byteAt(addr+16u+r%8u) >> ((r/8u)*2u);
+                i |= (hi&3u)<<4u;
+                l |= hi&48u;
+            }
+            dots[row] += x0*lookup(lut+i) + x1*lookup(lut+l);
+            if (!scalar) {
+                dots[row] += bitcast<i32>(scratch[col+1u])*lookup(lut+p.cb/2u+i)
+                          + bitcast<i32>(scratch[col+33u])*lookup(lut+p.cb/2u+l);
+            }
+        }
+    }
+    sums[lane]=dots;
+    workgroupBarrier();
+    for(var h=32u; h>0u; h/=2u) {
+        if(lane<h) { sums[lane]+=sums[lane+h]; }
+        workgroupBarrier();
+    }
+    if(lane<4u) {
+        let row=strip*4u+lane;
+        let scale=unpack2x16float(weights[scales+row/2u])[row%2u];
+        let outIdx=p.dst + (v%p.slots)*p.ds1 + (v/p.slots)*p.ds2 + row;
+        dst[outIdx]=f32(sums[0][lane])*bitcast<f32>(scratch[offset+p.k+1u])*scale;
+    }
+}

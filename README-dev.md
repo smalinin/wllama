@@ -218,6 +218,10 @@ Firefox resolves WebGPU promises only when it polls the device, and it polls on 
 
 Firefox also polls the device (and waits for it) when script reads back a WebGPU canvas (`GetFrontBufferSnapshot` in `dom/webgpu/ipc/WebGPUParent.cpp`). The poll runs all completed callbacks, ours too. `src/patch/webgpu-poll.js` uses this: on Firefox, after each `onSubmittedWorkDone()` and `mapAsync()`, it clears a 1x1 WebGPU canvas on the same device and draws it into a 2D canvas. The canvas needs new work for each read back, otherwise Firefox gives the last frame without a poll. If the patch fails, it disables itself and the waits use the 100 ms timer again.
 
+On desktop Firefox for Linux the worker uses `rgba8unorm` for the polling canvas. On Firefox 162 with NVIDIA, reading the default BGRA shared texture can stall for 60 seconds and fail with `BufferStillMapped`.
+The worker also calls `submit([])` after 8 MiB of writes without a submission so Firefox can recycle Vulkan staging allocations during model loading. Each normal submission resets this count.
+The worker still awaits the original WebGPU promises.
+
 Performance numbers of the 2 patches: https://github.com/ngxson/wllama/pull/341
 
 ### Asyncify with wasm exceptions

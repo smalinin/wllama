@@ -52,6 +52,8 @@ Demo:
 
 ## How to use
 
+See [MiniCPM5 Tarkh-v2 in Chrome](guides/tarkh.md) for the local TVQ build, device selection and tests.
+
 ### Use Wllama inside React Typescript project
 
 Install it:

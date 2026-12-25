@@ -14,7 +14,7 @@ const KEY_SPLIT_NO = 'split.no';
 const KEY_SPLIT_COUNT = 'split.count';
 const KEY_SPLIT_TENSORS_COUNT = 'split.tensors.count';
 
-enum GgufType {
+export enum GgufType {
   UINT8 = 0,
   INT8 = 1,
   UINT16 = 2,
@@ -216,7 +216,7 @@ export const readGgufInfo = async (
   };
 };
 
-class Writer {
+export class Writer {
   private parts: Uint8Array[] = [];
   private length = 0;
   bytes(b: Uint8Array) {
