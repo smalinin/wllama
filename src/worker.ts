@@ -22,6 +22,7 @@ import {
 import {
   LLAMA_CPP_WORKER_CODE,
   WEBGPU_POLL_PATCH_CODE,
+  WEBGPU_BATCH_PATCH_CODE,
   RPC_TRANSPORT_WORKER_CODE,
 } from './workers-code/generated';
 import { WllamaError, WllamaRuntimeError } from './wllama';
@@ -234,6 +235,7 @@ export class ProxyToWorker {
     const completeCode: string = [
       `const RUN_OPTIONS = ${JSON.stringify(runOptions)};`,
       WEBGPU_POLL_PATCH_CODE,
+      WEBGPU_BATCH_PATCH_CODE,
       `function wModuleInit() { ${mainModuleCode}; return Module; }`,
       RPC_TRANSPORT_WORKER_CODE,
       LLAMA_CPP_WORKER_CODE,

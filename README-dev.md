@@ -224,6 +224,17 @@ The worker still awaits the original WebGPU promises.
 
 Performance numbers of the 2 patches: https://github.com/ngxson/wllama/pull/341
 
+### WebGPU parameter uploads and bind groups
+
+`src/patch/webgpu-batch.js` runs in the inference worker after the Firefox polling patch.
+ggml-webgpu writes one uniform slot per dispatch in `ggml_webgpu_param_arena`. The worker copies each write immediately because the caller reuses the WASM memory.
+It sends the changed range to the GPU before submit, a queue wait or a write to another buffer. Each arena keeps its own copy so gaps between writes retain their values.
+Weights and other buffers follow the existing upload path.
+
+The worker reuses layout zero per compute pipeline. It keeps up to 4096 bind groups per device, indexed by dispatch order since the last buffer map.
+A slot is a hint. Reuse requires the same layout, binding numbers, buffer objects, offsets and sizes.
+The cache only stores buffer groups with a final binding for the parameter arena. Recheck the label, slot allocation and binding order when updating ggml-webgpu.
+
 ### Asyncify with wasm exceptions
 
 The default build uses JSPI and relaxed SIMD. If the browser misses one of them, wllama uses the compat build (`needCompat()` in `src/utils.ts`): asyncify, no relaxed SIMD. Both builds use 32-bit memory.
