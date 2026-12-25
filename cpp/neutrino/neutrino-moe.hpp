@@ -84,13 +84,14 @@ static std::optional<webgpu_encoded_op> neu_fuse(webgpu_context & ctx, ggml_cgra
 static std::optional<webgpu_encoded_op> neu_pair(webgpu_context & ctx, ggml_cgraph * graph, int idx, int & num_ops) {
     auto ** n = graph->nodes + idx;
     const bool gate = n[0]->op == GGML_OP_UNARY;
+    const bool tanh_gate = gate && ggml_get_unary_op(n[0]) == GGML_UNARY_OP_TANH;
     if (gate) {
-        if (ggml_get_unary_op(n[0]) != GGML_UNARY_OP_SIGMOID ||
-            !ggml_can_fuse(graph, idx, {GGML_OP_UNARY, GGML_OP_MUL}) || n[1]->src[1] != n[0]) return std::nullopt;
+        if ((!tanh_gate && ggml_get_unary_op(n[0]) != GGML_UNARY_OP_SIGMOID) ||
+            !ggml_can_fuse(graph, idx, {GGML_OP_UNARY, GGML_OP_MUL}) || n[1]->src[tanh_gate ? 0 : 1] != n[0]) return std::nullopt;
     } else if (!ggml_can_fuse(graph, idx, {GGML_OP_ADD, GGML_OP_SCALE}) ||
                ggml_get_op_params_f32(n[1], 1) != 0.0f) return std::nullopt;
     auto * x = n[0]->src[0];
-    auto * y = gate ? n[1]->src[0] : n[0]->src[1];
+    auto * y = gate ? n[1]->src[tanh_gate ? 1 : 0] : n[0]->src[1];
     auto * dst = n[1];
     auto & gpu = *ctx->global_ctx;
     const bool write_x = dst->data == x->data && dst->buffer == x->buffer;
@@ -104,7 +105,7 @@ static std::optional<webgpu_encoded_op> neu_pair(webgpu_context & ctx, ggml_cgra
     if (!gpu.neu_pair.pipeline) gpu.neu_pair = ggml_webgpu_create_pipeline(gpu.device, neu_pair_src, "neu_pair");
     const uint32_t count = ggml_nelements(dst);
     auto off = [&](ggml_tensor * t) { return uint32_t(ggml_webgpu_tensor_misalignment(ctx, t)/4); };
-    const std::vector<uint32_t> params = {off(x), off(y), write_x, count, gate ? 0u : uint32_t(dst->op_params[0]), gate, 0, 0};
+    const std::vector<uint32_t> params = {off(x), off(y), write_x, count, gate ? 0u : uint32_t(dst->op_params[0]), tanh_gate ? 2u : uint32_t(gate), 0, 0};
     num_ops = 2;
     uint32_t bx, by;
     compute_2d_workgroups(CEIL_DIV(count, 256u), gpu.capabilities.limits.maxComputeWorkgroupsPerDimension, bx, by);

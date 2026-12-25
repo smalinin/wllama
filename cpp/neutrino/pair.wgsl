@@ -14,7 +14,9 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) grid:
     let a = x[p.x+i];
     let b = y[p.y+i];
     var result: f32;
-    if (p.gate != 0u) {
+    if (p.gate == 2u) {
+        result = tanh(clamp(a, -9.010913, 9.010913))*b;
+    } else if (p.gate == 1u) {
         result = b*(1.0/(1.0+exp(-a)));
     } else {
         result = (a+b)*p.scale;

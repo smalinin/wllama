@@ -77,7 +77,8 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
     // One extra rotate workgroup packs each chunk. Each of the 128 experts can pad its last tile by seven slots.
     const uint32_t chunks = grouped ? CEIL_DIV(count, 1024u) : 0;
     const uint32_t tiles = grouped ? CEIL_DIV(count + chunks * 7u * 128u, 8u) : dense ? CEIL_DIV(count, 4u) : count;
-    compute_2d_workgroups(count + chunks, limit, ax, ay);
+    const bool correction = neu && cb == NEU_NF4_CORR && count == 1;
+    compute_2d_workgroups(count + chunks + correction, limit, ax, ay);
     compute_2d_workgroups(tiles * (neu ? (n + 31) / 32 : n / 4), limit, bx, by);
     auto result =
         ggml_backend_webgpu_build_multi(ctx, {{rotate,

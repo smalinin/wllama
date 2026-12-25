@@ -4,6 +4,10 @@
 
 var<workgroup> sums: array<f32,128>;
 
+fn nf5_pack(pairs: u32, code: u32) -> u32 {
+    return (weights[pairs+(code&1023u)]&65535u)|(weights[pairs+((code>>10u)&1023u)]<<16u);
+}
+
 fn nf(table: u32, data: u32, base: u32, r: u32, bits: u32, part: u32) -> f32 {
     let groupSize = select(128u,64u,bits==5u);
     let stride = 16u+bits*groupSize;
@@ -21,6 +25,25 @@ fn nf(table: u32, data: u32, base: u32, r: u32, bits: u32, part: u32) -> f32 {
                 let lo = (weights[pairs+(code&255u)]&65535u)|(weights[pairs+((code>>8u)&255u)]<<16u);
                 let hi = (weights[pairs+((code>>16u)&255u)]&65535u)|(weights[pairs+(code>>24u)]<<16u);
                 acc += dot4I8Packed(lo,scratch[idx])+dot4I8Packed(hi,scratch[idx+1u]);
+            }
+        } else if (bits==5u) {
+            // Five words hold eight groups of four 5-bit weights.
+            for (var j=0u; j<2u; j++) {
+                let a = start+16u+j*160u+r%32u;
+                let idx = base+p.k+i/4u+j*8u;
+                let w0 = weights[a];
+                let w1 = weights[a+32u];
+                let w2 = weights[a+64u];
+                let w3 = weights[a+96u];
+                let w4 = weights[a+128u];
+                acc += dot4I8Packed(nf5_pack(pairs,w0),scratch[idx]);
+                acc += dot4I8Packed(nf5_pack(pairs,(w0>>20u)|(w1<<12u)),scratch[idx+1u]);
+                acc += dot4I8Packed(nf5_pack(pairs,w1>>8u),scratch[idx+2u]);
+                acc += dot4I8Packed(nf5_pack(pairs,(w1>>28u)|(w2<<4u)),scratch[idx+3u]);
+                acc += dot4I8Packed(nf5_pack(pairs,(w2>>16u)|(w3<<16u)),scratch[idx+4u]);
+                acc += dot4I8Packed(nf5_pack(pairs,w3>>4u),scratch[idx+5u]);
+                acc += dot4I8Packed(nf5_pack(pairs,(w3>>24u)|(w4<<8u)),scratch[idx+6u]);
+                acc += dot4I8Packed(nf5_pack(pairs,w4>>12u),scratch[idx+7u]);
             }
         } else {
             for (var j=0u; j<groupSize; j+=4u) {
