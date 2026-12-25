@@ -122,7 +122,7 @@ struct webgpu_context_struct {
         set(needle "webgpu_pipeline memset_pipeline;")
         tvq_replace("${needle}" "${needle}
     webgpu_pipeline tvq_rotate, tvq_matmul[4], tvq_mixed_matmul;
-    webgpu_pipeline neu_rotate, neu_matmul, neu_grouped, neu_moe, neu_pair;
+    webgpu_pipeline neu_rotate, neu_matmul, neu_dense, neu_grouped, neu_moe, neu_pair;
     wgpu::Buffer packed_scratch;
     uint32_t neu_dispatches = 0;
     uint32_t tvq_dispatches = 0;")
@@ -171,7 +171,7 @@ if(TARGET ggml-webgpu)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
         file(READ "${path}" ${shader})
     endforeach()
-    foreach(shader rotate matmul moe pair trellis grouped)
+    foreach(shader rotate matmul moe pair trellis grouped dense)
         set(path "${CMAKE_CURRENT_LIST_DIR}/../neutrino/${shader}.wgsl")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
         file(READ "${path}" neu_${shader})
@@ -182,6 +182,7 @@ if(TARGET ggml-webgpu)
          static const char * neu_moe_src = R\"wgsl(${neu_moe})wgsl\";
          static const char * neu_pair_src = R\"wgsl(${neu_pair})wgsl\";
          static const char * neu_matmul_src = R\"wgsl(${params}${neu_trellis}${neu_matmul})wgsl\";
+         static const char * neu_dense_src = R\"wgsl(${params}${neu_dense})wgsl\";
          static const char * neu_grouped_src = R\"wgsl(${params}${neu_trellis}${neu_grouped})wgsl\";
          static const char * neu_scalar_src = R\"wgsl(${params}
 fn neu_dot4(a: u32, b: u32) -> i32 {

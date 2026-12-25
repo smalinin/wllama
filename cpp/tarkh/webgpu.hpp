@@ -26,14 +26,18 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
     const uint32_t cb = neu ? uint32_t(w->type) : mixed ? 0 : tvq_codebook_bytes(w->type);
     const uint32_t count = dst->ne[1] * dst->ne[2];
     const bool grouped = neu && ids && count >= 256 && (w->ne[0] == 1152 || w->ne[0] == 2304);
+    const bool dense = neu && cb >= NEU_NF4 && cb <= NEU_NF5 && count >= 32 && gpu.capabilities.supports_dot_product;
     auto & rotate = neu ? gpu.neu_rotate : gpu.tvq_rotate;
-    auto & matmul = grouped ? gpu.neu_grouped : neu ? gpu.neu_matmul : mixed ? gpu.tvq_mixed_matmul : gpu.tvq_matmul[w->type - WLLAMA_TVQ2];
+    auto & matmul = neu ? (dense ? gpu.neu_dense : grouped ? gpu.neu_grouped : gpu.neu_matmul)
+                        : (mixed ? gpu.tvq_mixed_matmul : gpu.tvq_matmul[w->type - WLLAMA_TVQ2]);
     if (!rotate.pipeline) {
         rotate = ggml_webgpu_create_pipeline(gpu.device, neu ? neu_rotate_src : tvq_rotate_src,
                                              neu ? "neu_rotate" : "tvq_rotate");
     }
     if (!matmul.pipeline) {
-        if (grouped) {
+        if (dense) {
+            matmul = ggml_webgpu_create_pipeline(gpu.device, neu_dense_src, "neu_dense");
+        } else if (grouped) {
             matmul = ggml_webgpu_create_pipeline(gpu.device, neu_grouped_src, "neu_grouped");
         } else if (neu) {
             const auto * shader = gpu.capabilities.supports_dot_product ? neu_matmul_src : neu_scalar_src;
@@ -70,9 +74,9 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
     const auto weight = ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, w);
     const auto limit = gpu.capabilities.limits.maxComputeWorkgroupsPerDimension;
     uint32_t ax, ay, bx, by;
-    // One extra rotate workgroup packs each chunk. Each of the 128 experts can pad its last tile by three slots.
+    // One extra rotate workgroup packs each chunk. Each of the 128 experts can pad its last tile by seven slots.
     const uint32_t chunks = grouped ? CEIL_DIV(count, 1024u) : 0;
-    const uint32_t tiles = grouped ? CEIL_DIV(count + chunks * 3u * 128u, 4u) : count;
+    const uint32_t tiles = grouped ? CEIL_DIV(count + chunks * 7u * 128u, 8u) : dense ? CEIL_DIV(count, 4u) : count;
     compute_2d_workgroups(count + chunks, limit, ax, ay);
     compute_2d_workgroups(tiles * (neu ? (n + 31) / 32 : n / 4), limit, bx, by);
     auto result =

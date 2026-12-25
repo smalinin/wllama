@@ -41,7 +41,7 @@ try {
 }
 ```
 
-For longer prompts on WebGPU, try `n_batch: 256` and `n_ubatch: 256` if memory allows. When a batch has at least 32 tokens, the kernel groups inputs by expert and reuses each set of decoded weights for up to four inputs. Smaller batches and single-token generation use the original kernel.
+For longer prompts on WebGPU, try `n_batch: 256` and `n_ubatch: 256` if memory allows. For batches of at least 32 tokens, the expert kernel groups up to eight inputs per set of decoded weights. On devices with packed integer dot products, the NF4 and NF5 kernels process four inputs at a time. Smaller batches and single-token generation use the original kernel.
 
 ## Optional recurrent draft
 

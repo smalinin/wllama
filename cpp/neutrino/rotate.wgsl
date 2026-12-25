@@ -15,8 +15,8 @@ var<workgroup> counts: array<atomic<u32>,128>;
 var<workgroup> offsets: array<u32,128>;
 var<workgroup> total: atomic<u32>;
 
-// Pack up to 1024 expert assignments in groups of four. The expert path leaves
-// 2*k words free after each rotated vector. At most 1024 + 3*128 slots are needed.
+// Pack up to 1024 expert assignments in groups of eight. The expert path leaves
+// 2*k words free after each rotated vector. At most 1024 + 7*128 slots are needed.
 fn route(first: u32, lane: u32) {
     var experts: vec4u;
     var ranks: vec4u;
@@ -31,7 +31,7 @@ fn route(first: u32, lane: u32) {
     workgroupBarrier();
     if (lane<128u) {
         let n = atomicLoad(&counts[lane]);
-        offsets[lane] = atomicAdd(&total,(n+3u)/4u);
+        offsets[lane] = atomicAdd(&total,(n+7u)/8u);
     }
     workgroupBarrier();
     let header = first*(3u*p.k+64u)+p.k;
@@ -41,10 +41,10 @@ fn route(first: u32, lane: u32) {
         if (v<p.count) {
             let e = experts[i];
             let j = ranks[i];
-            let start = header+4u+offsets[e]*4u;
+            let start = header+4u+offsets[e]*8u;
             scratch[start+j] = v;
             if (j+1u==atomicLoad(&counts[e])) {
-                for (var t=j+1u; t%4u!=0u; t++) { scratch[start+t] = p.count; }
+                for (var t=j+1u; t%8u!=0u; t++) { scratch[start+t] = p.count; }
             }
         }
     }
