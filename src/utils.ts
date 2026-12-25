@@ -1,3 +1,4 @@
+import { neutrinoShards } from './neutrino';
 import { readGgufInfo, splitBigGguf } from './gguf-split';
 
 export const joinBuffers = (buffers: Uint8Array[]): Uint8Array => {
@@ -137,7 +138,7 @@ export const MMPROJ_FILE_NAME = 'mmproj.gguf';
 export const DRAFT_FILE_NAME = 'draft.gguf';
 
 export type GgufRole =
-  | { role: 'model' }
+  | { role: 'model'; neutrino?: boolean }
   | { role: 'mmproj' }
   | { role: 'lora' }
   | { role: 'draft'; spec_type: string };
@@ -149,6 +150,9 @@ export const classifyGguf = async (blob: Blob): Promise<GgufRole> => {
     info = await readGgufInfo(blob);
   } catch {
     return { role: 'model' }; // llama.cpp reports the error
+  }
+  if (info.arch === 'inkling2_loop' && info.tensorNames.includes('nf_table')) {
+    return { role: 'model', neutrino: true };
   }
   if (info.arch === 'clip') return { role: 'mmproj' };
   if (info.type === 'adapter') return { role: 'lora' };
@@ -211,6 +215,8 @@ export const prepareBlobs = async (
       blobLoras.push(blob);
     } else if (r.role === 'draft') {
       setDraft(blob, r.spec_type);
+    } else if (r.neutrino) {
+      blobs.push(...(await neutrinoShards(blob)));
     } else {
       blobs.push(blob);
     }

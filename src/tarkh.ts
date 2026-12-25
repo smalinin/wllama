@@ -1,4 +1,14 @@
-import { GgufType as T, Writer } from './gguf-split';
+import {
+  GgufType as T,
+  Writer,
+  type Weight,
+  type Piece,
+  type Layout,
+  layout,
+  shards,
+  virtualShard,
+} from './gguf-split';
+export { virtualShard } from './gguf-split';
 
 // In-memory GGUF views only. The private types must match cpp/tarkh.
 const formats = {
@@ -40,81 +50,6 @@ type Tokenizer = {
   };
   added_tokens: { id: number; content: string; special: boolean }[];
 };
-type Weight = { name: string; shape: number[]; type: number; data: Layout };
-// The async worker only calls slice().arrayBuffer(). A real File with 100k
-// small slices is costly in Chrome. Merge adjacent reads in source file order.
-type Piece = { size: number; offset: number; source?: Blob };
-type Layout = { size: number; parts: Piece[] };
-
-function layout(parts: Piece[], size?: number): Layout {
-  const used = parts.reduce((s, p) => s + p.size, 0);
-  check(size === undefined || size >= used, 'matrix size');
-  if (size && used < size) parts.push({ size: size - used, offset: 0 });
-  return { size: size ?? used, parts };
-}
-
-export function virtualShard(name: string, parts: Piece[]): File {
-  const ends: number[] = [];
-  let size = 0;
-  for (const p of parts) ends.push((size += p.size));
-  async function read(a: number, b: number) {
-    const out = new Uint8Array(b - a);
-    let lo = 0,
-      hi = ends.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (ends[mid] <= a) lo = mid + 1;
-      else hi = mid;
-    }
-    const reads = new Map<
-      Blob,
-      { start: number; end: number; dst: number }[]
-    >();
-    for (let i = lo; i < parts.length; i++) {
-      const { size, offset, source } = parts[i];
-      const start = ends[i] - size;
-      if (start >= b) break;
-      if (!source) continue;
-      const list = reads.get(source) ?? [];
-      list.push({
-        start: offset + Math.max(a - start, 0),
-        end: offset + Math.min(b - start, size),
-        dst: Math.max(start - a, 0),
-      });
-      reads.set(source, list);
-    }
-    for (const [src, ranges] of reads) {
-      ranges.sort((x, y) => x.start - y.start);
-      for (let i = 0; i < ranges.length; ) {
-        const start = ranges[i].start;
-        let end = ranges[i].end,
-          j = i + 1;
-        while (
-          j < ranges.length &&
-          ranges[j].start <= end + 1024 * 1024 &&
-          ranges[j].end - start <= 32 * 1024 ** 2
-        ) {
-          end = Math.max(end, ranges[j++].end);
-        }
-        const data = new Uint8Array(await src.slice(start, end).arrayBuffer());
-        check(data.length === end - start, 'short read');
-        for (; i < j; i++) {
-          const r = ranges[i];
-          out.set(data.subarray(r.start - start, r.end - start), r.dst);
-        }
-      }
-    }
-    return out.buffer;
-  }
-  return {
-    name,
-    size,
-    slice: (a = 0, b = size) => ({
-      arrayBuffer: () => read(a, Math.min(size, b)),
-    }),
-  } as File;
-}
-
 function check(condition: unknown, what: string): asserts condition {
   if (!condition) throw new Error('Unsupported or invalid Tarkh-v2: ' + what);
 }
@@ -245,55 +180,6 @@ function metadata(tok: Tokenizer, draft?: Draft, large = false) {
     String.raw`{{ bos_token }}{% for m in messages %}{{ '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>\n' }}{% if enable_thinking is defined and not enable_thinking %}{{ '\n</think>\n\n' }}{% endif %}{% endif %}`
   );
   return { count, bytes: w.finish(1) };
-}
-
-function shards(weights: Weight[], meta: ReturnType<typeof metadata>) {
-  const groups: Weight[][] = [];
-  let size = 0;
-  for (const wt of weights) {
-    check(wt.data.size % 32 === 0, wt.name);
-    if (!groups.length || size + wt.data.size > 1024 ** 3) {
-      groups.push([]);
-      size = 0;
-    }
-    groups[groups.length - 1].push(wt);
-    size += wt.data.size;
-  }
-  const pad = (i: number) => String(i).padStart(5, '0');
-  return groups.map((group, i) => {
-    const w = new Writer();
-    w.u32(0x46554747);
-    w.u32(3);
-    w.u64(group.length);
-    w.u64(3 + (i === 0 ? meta.count : 0));
-    if (i === 0) w.bytes(meta.bytes);
-    w.str('split.no');
-    w.u32(T.UINT16);
-    w.u16(i);
-    w.str('split.count');
-    w.u32(T.UINT16);
-    w.u16(groups.length);
-    w.str('split.tensors.count');
-    w.u32(T.INT32);
-    w.i32(weights.length);
-    let offset = 0;
-    for (const wt of group) {
-      w.str(wt.name);
-      w.u32(wt.shape.length);
-      for (const dim of wt.shape) w.u64(dim);
-      w.u32(wt.type);
-      w.u64(offset);
-      offset += wt.data.size;
-    }
-    const header = new Blob([w.finish(32)]);
-    return virtualShard(
-      'model-' + pad(i + 1) + '-of-' + pad(groups.length) + '.gguf',
-      [
-        { source: header, offset: 0, size: header.size },
-        ...group.flatMap((t) => t.data.parts),
-      ]
-    );
-  });
 }
 
 // int8row stores unsigned bytes biased by 128 and one half scale per row.

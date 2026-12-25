@@ -2,7 +2,7 @@
 function(tvq_replace needle replacement)
     string(FIND "${source}" "${needle}" pos)
     if(pos EQUAL -1)
-        message(FATAL_ERROR "Tarkh integration needs updating in ${file}: ${needle}")
+        message(FATAL_ERROR "Packed model integration needs updating in ${file}: ${needle}")
     endif()
     string(REPLACE "${needle}" "${replacement}" source "${source}")
     set(source "${source}" PARENT_SCOPE)
@@ -17,7 +17,18 @@ function(tvq_source target path)
     if(target STREQUAL "ggml-base")
         set(needle "static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {")
         tvq_replace("${needle}" "#include \"tvq.h\"
+#include \"neutrino.h\"
 ${needle}
+    [NEU_NF4] = { .type_name = \"nf4\", .blck_size = 128, .type_size = 72, .is_quantized = true },
+    [NEU_NF4_CORR] = { .type_name = \"nf4_corr\", .blck_size = 128, .type_size = 76, .is_quantized = true },
+    [NEU_NF5] = { .type_name = \"nf5\", .blck_size = 128, .type_size = 88, .is_quantized = true },
+    [NEU_OUTPUT] = { .type_name = \"nf_output\", .blck_size = 128, .type_size = 48, .is_quantized = true },
+    [NEU_TB_MIN + 0] = { .type_name = \"tb18\", .blck_size = 128, .type_size = 18, .is_quantized = true },
+    [NEU_TB_MIN + 1] = { .type_name = \"tb20\", .blck_size = 128, .type_size = 20, .is_quantized = true },
+    [NEU_TB_MIN + 2] = { .type_name = \"tb22\", .blck_size = 128, .type_size = 22, .is_quantized = true },
+    [NEU_TB_MIN + 3] = { .type_name = \"tb24\", .blck_size = 128, .type_size = 24, .is_quantized = true },
+    [NEU_TB_MIN + 4] = { .type_name = \"tb26\", .blck_size = 128, .type_size = 26, .is_quantized = true },
+    [NEU_TB_MIN + 5] = { .type_name = \"tb28\", .blck_size = 128, .type_size = 28, .is_quantized = true },
     [WLLAMA_TVQ2]  = { .type_name = \"tvq2\",   .blck_size = 256, .type_size = 68,  .is_quantized = true },
     [WLLAMA_TVQ25] = { .type_name = \"tvq2p5\", .blck_size = 256, .type_size = 84,  .is_quantized = true },
     [WLLAMA_TVQ3]  = { .type_name = \"tvq3\",   .blck_size = 256, .type_size = 100, .is_quantized = true },
@@ -42,19 +53,38 @@ ${needle}
         } else {
             ${needle}
         }")
+    elseif(name STREQUAL "inkling.cpp")
+        set(needle "data.preserved_tokens = { HEADER, THINK, TEXT, TOOL_JSON, END };")
+        tvq_replace("${needle}" "if (inputs.add_generation_prompt && data.generation_prompt.empty() && string_ends_with(data.prompt.str(), HEADER + TEXT)) {
+        data.generation_prompt = HEADER + TEXT;
+    }
+    ${needle}")
+    elseif(name STREQUAL "llama-vocab.cpp")
+        set(needle "|| t.first == \"<|flush|>\"")
+        tvq_replace("${needle}" "|| (t.second == special_eos_id && t.first == \"<|content_model_end_sampling|>\")
+                    ${needle}")
     elseif(target STREQUAL "llama")
         set(needle "const char * llama_ftype_name(llama_ftype ftype) {")
         tvq_replace("${needle}" "#include \"tvq.h\"
+#include \"neutrino.h\"
 ${needle}
+    if ((ftype & ~LLAMA_FTYPE_GUESSED) == NEU_OUTPUT) return \"Neutrino 2 packed\";
     if ((ftype & ~LLAMA_FTYPE_GUESSED) == WLLAMA_TVQ2) return \"Tarkh TVQ mixed\";")
         set(needle "switch (type_max) {")
-        tvq_replace("${needle}" "if (is_tvq(type_max)) {
+        tvq_replace("${needle}" "if (n_type.count(static_cast<ggml_type>(NEU_OUTPUT))) {
+            ftype = static_cast<llama_ftype>(NEU_OUTPUT);
+        } else if (is_tvq(type_max)) {
             ftype = static_cast<llama_ftype>(WLLAMA_TVQ2);
         } else ${needle}")
     elseif(target STREQUAL "ggml-cpu")
         set(needle "static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {")
         tvq_replace("${needle}" "#include \"cpu.h\"
+#include \"neutrino-cpu.h\"
 ${needle}
+    if ((tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID) && is_neutrino(tensor->src[0]->type)) {
+        neu_forward(params, tensor);
+        return;
+    }
     if ((tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID) && is_tvq(tensor->src[0]->type)) {
         tvq_forward(params, tensor);
         return;
@@ -63,21 +93,23 @@ ${needle}
         set(needle "webgpu_pipeline memset_pipeline;")
         tvq_replace("${needle}" "${needle}
     webgpu_pipeline tvq_rotate, tvq_matmul[4], tvq_mixed_matmul;
-    wgpu::Buffer tvq_scratch;
+    webgpu_pipeline neu_rotate, neu_matmul;
+    wgpu::Buffer packed_scratch;
+    uint32_t neu_dispatches = 0;
     uint32_t tvq_dispatches = 0;")
         set(needle "static std::optional<webgpu_encoded_op> ggml_webgpu_encode(")
         tvq_replace("${needle}" "#include \"webgpu.hpp\"
 ${needle}")
         set(needle "switch (node->op) {
             // no-ops")
-        tvq_replace("${needle}" "if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && is_tvq(src0->type)) {
-        return tvq_encode(ctx, node);
+        tvq_replace("${needle}" "if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && (is_tvq(src0->type) || is_neutrino(src0->type))) {
+        return packed_encode(ctx, node);
     }
     ${needle}")
         set(needle "bool supports_op = false;
     switch (op->op)")
-        tvq_replace("${needle}" "if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) && is_tvq(src0->type)) {
-        return tvq_supports(op);
+        tvq_replace("${needle}" "if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) && (is_tvq(src0->type) || is_neutrino(src0->type))) {
+        return packed_supports(op);
     }
     ${needle}")
     endif()
@@ -86,10 +118,11 @@ ${needle}")
     set_source_files_properties("${file}" TARGET_DIRECTORY ${target} PROPERTIES HEADER_FILE_ONLY ON)
     target_sources(${target} PRIVATE "${out}")
     set_source_files_properties("${out}" TARGET_DIRECTORY ${target}
-        PROPERTIES INCLUDE_DIRECTORIES "${dir};${CMAKE_CURRENT_SOURCE_DIR}/cpp/tarkh;${CMAKE_CURRENT_BINARY_DIR}")
+        PROPERTIES INCLUDE_DIRECTORIES "${dir};${CMAKE_CURRENT_SOURCE_DIR}/cpp/tarkh;${CMAKE_CURRENT_SOURCE_DIR}/cpp/neutrino;${CMAKE_CURRENT_BINARY_DIR}")
 endfunction()
 
 tvq_source(llama src/llama-model-loader.cpp)
+tvq_source(llama src/llama-vocab.cpp)
 tvq_source(llama src/models/eagle3.cpp)
 tvq_source(ggml-base ggml/src/ggml.c)
 tvq_source(ggml-cpu ggml/src/ggml-cpu/ggml-cpu.c)
@@ -99,8 +132,25 @@ if(TARGET ggml-webgpu)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
         file(READ "${path}" ${shader})
     endforeach()
+    foreach(shader rotate matmul)
+        set(path "${CMAKE_CURRENT_LIST_DIR}/../neutrino/${shader}.wgsl")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+        file(READ "${path}" neu_${shader})
+    endforeach()
+    string(REPLACE "dot4I8Packed(" "neu_dot4(" neu_scalar "${neu_matmul}")
     file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/tvq-wgsl.hpp" CONTENT
-        "static const char * tvq_rotate_src = R\"wgsl(${params}${rotate})wgsl\";
+        "static const char * neu_rotate_src = R\"wgsl(${params}${neu_rotate})wgsl\";
+         static const char * neu_matmul_src = R\"wgsl(${params}${neu_matmul})wgsl\";
+         static const char * neu_scalar_src = R\"wgsl(${params}
+fn neu_dot4(a: u32, b: u32) -> i32 {
+    var sum = 0i;
+    for (var i=0u; i<32u; i+=8u) {
+        sum += extractBits(i32(a),i,8u)*extractBits(i32(b),i,8u);
+    }
+    return sum;
+}
+${neu_scalar})wgsl\";
+         static const char * tvq_rotate_src = R\"wgsl(${params}${rotate})wgsl\";
          static const char * tvq_matmul_src = R\"wgsl(${params}${matmul})wgsl\";" @ONLY)
     tvq_source(ggml-webgpu ggml/src/ggml-webgpu/ggml-webgpu.cpp)
 endif()

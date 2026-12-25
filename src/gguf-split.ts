@@ -50,6 +50,8 @@ interface GgufKv {
 }
 
 interface GgufTensorInfo {
+  shape: number[];
+  type: number;
   name: string;
   raw: Uint8Array; // name, n_dims, dims and type, without the offset
   offset: number; // relative to the data section
@@ -168,9 +170,11 @@ const parseHeader = (bytes: Uint8Array): GgufHeader => {
     const start = r.pos;
     const name = r.str();
     const nDims = r.u32();
-    r.skip(nDims * 8 + 4); // dims and type
+    if (nDims > 4) throw new Error('Invalid GGUF rank');
+    const shape = Array.from({ length: nDims }, () => r.u64());
+    const type = r.u32();
     const raw = r.slice(start);
-    tensors.push({ name, raw, offset: r.u64() });
+    tensors.push({ name, shape, type, raw, offset: r.u64() });
   }
   const dataStart = Math.ceil(r.pos / alignment) * alignment;
   return {
@@ -185,7 +189,7 @@ const parseHeader = (bytes: Uint8Array): GgufHeader => {
   };
 };
 
-const readHeader = async (blob: Blob): Promise<GgufHeader> => {
+export const readHeader = async (blob: Blob): Promise<GgufHeader> => {
   let size = 8 * 1024 * 1024;
   while (true) {
     size = Math.min(size, blob.size);
@@ -330,3 +334,139 @@ export const splitBigGguf = async (blob: Blob): Promise<Blob[]> => {
     );
   });
 };
+
+function checkShard(ok: boolean, what: string) {
+  if (!ok) throw new Error('Invalid virtual GGUF shard: ' + what);
+}
+
+export type Weight = {
+  name: string;
+  shape: number[];
+  type: number;
+  data: Layout;
+};
+// The async worker only calls slice().arrayBuffer(). A real File with 100k
+// small slices is costly in Chrome. Merge adjacent reads in source file order.
+export type Piece = { size: number; offset: number; source?: Blob };
+export type Layout = { size: number; parts: Piece[] };
+
+export function layout(parts: Piece[], size?: number): Layout {
+  const used = parts.reduce((s, p) => s + p.size, 0);
+  checkShard(size === undefined || size >= used, 'matrix size');
+  if (size && used < size) parts.push({ size: size - used, offset: 0 });
+  return { size: size ?? used, parts };
+}
+
+export function virtualShard(name: string, parts: Piece[]): File {
+  const ends: number[] = [];
+  let size = 0;
+  for (const p of parts) ends.push((size += p.size));
+  async function read(a: number, b: number) {
+    const out = new Uint8Array(b - a);
+    let lo = 0,
+      hi = ends.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (ends[mid] <= a) lo = mid + 1;
+      else hi = mid;
+    }
+    const reads = new Map<
+      Blob,
+      { start: number; end: number; dst: number }[]
+    >();
+    for (let i = lo; i < parts.length; i++) {
+      const { size, offset, source } = parts[i];
+      const start = ends[i] - size;
+      if (start >= b) break;
+      if (!source) continue;
+      const list = reads.get(source) ?? [];
+      list.push({
+        start: offset + Math.max(a - start, 0),
+        end: offset + Math.min(b - start, size),
+        dst: Math.max(start - a, 0),
+      });
+      reads.set(source, list);
+    }
+    for (const [src, ranges] of reads) {
+      ranges.sort((x, y) => x.start - y.start);
+      for (let i = 0; i < ranges.length; ) {
+        const start = ranges[i].start;
+        let end = ranges[i].end,
+          j = i + 1;
+        while (
+          j < ranges.length &&
+          ranges[j].start <= end + 1024 * 1024 &&
+          ranges[j].end - start <= 32 * 1024 ** 2
+        ) {
+          end = Math.max(end, ranges[j++].end);
+        }
+        const data = new Uint8Array(await src.slice(start, end).arrayBuffer());
+        checkShard(data.length === end - start, 'short read');
+        for (; i < j; i++) {
+          const r = ranges[i];
+          out.set(data.subarray(r.start - start, r.end - start), r.dst);
+        }
+      }
+    }
+    return out.buffer;
+  }
+  return {
+    name,
+    size,
+    slice: (a = 0, b = size) => ({
+      arrayBuffer: () => read(a, Math.min(size, b)),
+    }),
+  } as File;
+}
+
+export function shards(
+  weights: Weight[],
+  meta: { count: number; bytes: Uint8Array }
+) {
+  const groups: Weight[][] = [];
+  let size = 0;
+  for (const wt of weights) {
+    checkShard(wt.data.size % 32 === 0, wt.name);
+    if (!groups.length || size + wt.data.size > 1024 ** 3) {
+      groups.push([]);
+      size = 0;
+    }
+    groups[groups.length - 1].push(wt);
+    size += wt.data.size;
+  }
+  const pad = (i: number) => String(i).padStart(5, '0');
+  return groups.map((group, i) => {
+    const w = new Writer();
+    w.u32(0x46554747);
+    w.u32(3);
+    w.u64(group.length);
+    w.u64(3 + (i === 0 ? meta.count : 0));
+    if (i === 0) w.bytes(meta.bytes);
+    w.str('split.no');
+    w.u32(GgufType.UINT16);
+    w.u16(i);
+    w.str('split.count');
+    w.u32(GgufType.UINT16);
+    w.u16(groups.length);
+    w.str('split.tensors.count');
+    w.u32(GgufType.INT32);
+    w.i32(weights.length);
+    let offset = 0;
+    for (const wt of group) {
+      w.str(wt.name);
+      w.u32(wt.shape.length);
+      for (const dim of wt.shape) w.u64(dim);
+      w.u32(wt.type);
+      w.u64(offset);
+      offset += wt.data.size;
+    }
+    const header = new Blob([w.finish(32)]);
+    return virtualShard(
+      'model-' + pad(i + 1) + '-of-' + pad(groups.length) + '.gguf',
+      [
+        { source: header, offset: 0, size: header.size },
+        ...group.flatMap((t) => t.data.parts),
+      ]
+    );
+  });
+}

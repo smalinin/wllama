@@ -155,6 +155,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/tools/server)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/tools/mtmd)
 
 add_executable(wllama ${WLLAMA_SRC})
+tvq_source(wllama common/parsers/inkling.cpp)
 
 # must match LIBLLAMA_VERSION in scripts/build_worker.sh
 execute_process(COMMAND git rev-list --count HEAD
