@@ -9,7 +9,7 @@ Choose one local model for WebGPU or WASM CPU.
 
 The loader reads tensor formats from the manifest. Both files work without conversion.
 Use the JavaScript and WASM from the same local build. The published 4.1.0 WASM lacks the TVQ kernels.
-The adapter does not support tool calls. The optional draft examples below were tested with v2 only.
+Both checkpoints support tool calls. The optional draft examples below were tested with v2 only.
 
 ## Try it
 
@@ -53,6 +53,58 @@ try {
 
 A direct URL ending in .tarkh can also be passed to loadModelFromUrl with the same options.
 This path needs sufficient origin storage for the original checkpoint.
+
+## Tool calls
+
+Open the [tools demo](http://localhost:8080/examples/tools/), choose a device and pick either .tarkh file. Try the weather prompt. The demo uses simulated weather data.
+
+Pass OpenAI function definitions to `createChatCompletion`. The MiniCPM5 template and llama.cpp handle the XML format internally.
+The application validates and runs each function, then sends its result back with the matching call ID.
+Use a context large enough for the definitions, history, results and answer. Try `n_ctx: 2048` for the demo.
+
+```js
+// After loadModel, before w.exit()
+const messages = [{ role: 'user', content: 'Use get_weather for Paris.' }];
+const request = {
+  messages,
+  tools: [{
+    type: 'function',
+    function: {
+      name: 'get_weather',
+      description: 'Look up the current weather for a city.',
+      parameters: {
+        type: 'object',
+        properties: { city: { type: 'string' } },
+        required: ['city'],
+      },
+    },
+  }],
+  chat_template_kwargs: { enable_thinking: false },
+  temperature: 0,
+  max_tokens: 96,
+};
+const { message } = (await w.createChatCompletion(request)).choices[0];
+messages.push(message);
+for (const call of message.tool_calls ?? []) {
+  const { city } = JSON.parse(call.function.arguments);
+  if (call.function.name !== 'get_weather' || typeof city !== 'string')
+    throw new Error('Invalid weather call');
+  messages.push({
+    role: 'tool',
+    tool_call_id: call.id,
+    content: JSON.stringify({ city, temperature_c: 17, conditions: 'sunny' }),
+  });
+}
+if (message.tool_calls?.length) {
+  const answer = await w.createChatCompletion({ ...request, tool_choice: 'none' });
+  console.log(answer.choices[0].message.content);
+} else {
+  console.log(message.content);
+}
+```
+
+The default `tool_choice` is `'auto'`. Use `'required'` to request a call or `{ type: 'function', function: { name: 'get_weather' } }` to select one function.
+For streaming, collect `delta.tool_calls` by index and concatenate argument fragments before parsing JSON. See `examples/tools/index.html`.
 
 ## Firefox on Linux
 
@@ -129,6 +181,7 @@ node scripts/test-tarkh.mjs /path/to/MiniCPM5-15B-A2.5B-Tarkh-v2.tarkh both /pat
 
 Use cpu or gpu in place of both to test one backend. The optional final number sets the draft limit.
 The test opens a temporary Chrome profile, uses a local file picker and checks both text completion and a Russian chat turn.
+Without a draft it also checks a weather tool call, its JSON arguments and the response to a simulated result.
 It then runs four 32-token greedy completions with the prompt cache disabled. Each RESULT line contains JSON with timings and text.
 With a draft, the test also checks that the target accepted at least one proposal across the four runs.
 It fails if WebGPU silently falls back to WASM. On Linux the test requests Vulkan and enables

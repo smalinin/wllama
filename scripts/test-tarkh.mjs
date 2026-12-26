@@ -113,6 +113,50 @@ try {
             ],
             chat_template_kwargs: { enable_thinking: false },
           });
+          let toolCall, toolReply;
+          if (!draft) {
+            const messages = [
+              {
+                role: 'user',
+                content:
+                  'Use get_weather to check the current weather in Paris. Do not guess.',
+              },
+            ];
+            const request = {
+              ...params,
+              max_tokens: 96,
+              chat_template_kwargs: { enable_thinking: false },
+              tools: [
+                {
+                  type: 'function',
+                  function: {
+                    name: 'get_weather',
+                    description: 'Look up the current weather for a city.',
+                    parameters: {
+                      type: 'object',
+                      properties: { city: { type: 'string' } },
+                      required: ['city'],
+                    },
+                  },
+                },
+              ],
+              messages,
+            };
+            const first = await w.createChatCompletion(request);
+            const { message, finish_reason } = first.choices[0];
+            toolCall = message.tool_calls?.[0];
+            if (finish_reason !== 'tool_calls' || !toolCall?.id)
+              throw new Error(
+                'Expected tool call, got ' + JSON.stringify(message)
+              );
+            messages.push(message, {
+              role: 'tool',
+              tool_call_id: toolCall.id,
+              content: '{"temperature_c":17,"conditions":"sunny"}',
+            });
+            const follow = await w.createChatCompletion(request);
+            toolReply = follow.choices[0].message.content;
+          }
           const prompts = {
             en: 'Once upon a time in a distant kingdom,',
             ru: 'Зимой в маленькой деревне на берегу реки каждое утро',
@@ -132,6 +176,8 @@ try {
           }
           return {
             runs,
+            toolCall,
+            toolReply,
             loadSeconds,
             text: answer.choices[0].text,
             tokensPerSecond: answer.timings.predicted_per_second,
@@ -157,6 +203,13 @@ try {
     );
     assert.match(result.text, /Paris/);
     assert.match(result.chat, /Париж/);
+    if (!pack) {
+      assert.equal(result.toolCall.function.name, 'get_weather');
+      assert.deepEqual(JSON.parse(result.toolCall.function.arguments), {
+        city: 'Paris',
+      });
+      assert.match(result.toolReply, /17/);
+    }
     let proposed = 0,
       accepted = 0;
     for (const { timings: t } of result.runs) {

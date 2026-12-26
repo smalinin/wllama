@@ -104,7 +104,12 @@ ${needle}
             ftype = static_cast<llama_ftype>(WLLAMA_TVQ2);
         } else ${needle}")
     elseif(target STREQUAL "ggml-cpu")
-        set(needle "static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {")
+        set(needle "static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
+    GGML_ASSERT(params);
+
+    if (tensor->op == GGML_OP_NONE || ggml_is_empty(tensor)) {
+        return;
+    }")
         tvq_replace("${needle}" "#include \"cpu.h\"
 #include \"neutrino-cpu.h\"
 ${needle}

@@ -213,8 +213,13 @@
     <button id="btn_load_remote">Load remote model (Qwen3.5-0.8B)</button><br />
     <small>Downloads ~530MB from Hugging Face</small><br /><br />
 
-    Or pick a local GGUF file:<br />
-    <input type="file" id="btn_pick_files" accept=".gguf" /><br /><br />
+    Or pick a local GGUF or MiniCPM5 Tarkh-v2 or v2-L file:<br />
+    <input type="file" id="btn_pick_files" accept=".gguf,.tarkh" />
+    <select id="device" aria-label="Local model device">
+      <option value="999">WebGPU (automatic fallback)</option>
+      <option value="0">WASM CPU</option>
+    </select>
+    <br /><br />
 
     <div id="progress_bar_wrap"><div id="progress_bar"></div></div>
     <span id="status_text"></span><br /><br />
@@ -350,6 +355,12 @@
         switch (name) {
           case 'calculator': {
             try {
+              if (
+                typeof args.expression !== 'string' ||
+                !/^[0-9+*/().\s-]+$/.test(args.expression)
+              ) {
+                return { error: 'Expected an arithmetic expression' };
+              }
               const result = Function(
                 '"use strict"; return (' + args.expression + ')'
               )();
@@ -651,7 +662,16 @@
           wllama.setCompat('default');
         }
         try {
-          await wllama.loadModel([file]);
+          const tarkh = file.name.toLowerCase().endsWith('.tarkh');
+          await wllama.loadModel([file], {
+            n_gpu_layers: Number(document.getElementById('device').value),
+            ...(tarkh && {
+              n_ctx: 2048,
+              n_batch: 128,
+              n_ubatch: 128,
+              default_template_kwargs: { enable_thinking: false },
+            }),
+          });
           setStatus('Model loaded!');
           setRunDisabled(false);
         } catch (err) {

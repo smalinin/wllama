@@ -59,6 +59,68 @@ const dsparkLayers = [2, 8, 14, 20, 26];
 type Draft = 'draft-eagle3' | 'draft-dspark';
 type DraftPack = { file: Blob; spec: Draft };
 
+// The checkpoints omit the chat template. Keep the MiniCPM5 markers for llama.cpp's parser.
+export const tarkhChatTemplate: string = String.raw`{{- bos_token }}
+{%- set use_tools = tools and tool_choice != 'none' %}
+{%- if use_tools %}
+  {{- '<|im_start|>system\n' }}
+  {%- if messages[0].role == 'system' %}
+    {{- messages[0].content + '\n\n' }}
+  {%- endif %}
+  {{- '# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>' }}
+  {%- for tool in tools %}
+    {%- if tool_choice is not mapping or tool.function.name == tool_choice.function.name %}
+      {{- '\n' + (tool | tojson(ensure_ascii=False)) }}
+    {%- endif %}
+  {%- endfor %}
+  {{- '\n</tools>\n\nTool usage guidelines:' }}
+  {%- if tool_choice == 'required' or tool_choice is mapping %}
+    {{- '\n- You must call a provided function. Respond with the function call only.' }}
+  {%- else %}
+    {{- '\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.' }}
+  {%- endif %}
+  {{- '\n- When calling a function, return an XML object within <function ... </function> using:\n<function name="function-name"><param name="param-name">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name="param-name"><![CDATA[...multi-line value...]]></param>' }}
+  {{- '<|im_end|>\n' }}
+{%- endif %}
+{%- for m in messages %}
+  {%- if m.role == 'tool' %}
+    {%- if loop.first or messages[loop.index0 - 1].role != 'tool' %}
+      {{- '<|im_start|>user' }}
+    {%- endif %}
+    {{- '\n<tool_response>\n' + m.content + '\n</tool_response>' }}
+    {%- if loop.last or messages[loop.index0 + 1].role != 'tool' %}
+      {{- '<|im_end|>\n' }}
+    {%- endif %}
+  {%- elif not (use_tools and loop.first and m.role == 'system') %}
+    {{- '<|im_start|>' + m.role + '\n' + (m.content or '') }}
+    {%- if m.tool_calls %}
+      {%- for call in m.tool_calls %}
+        {%- if not loop.first or m.content %}{{- '\n' }}{%- endif %}
+        {{- '<function name="' + call.function.name + '">' }}
+        {%- for name, value in call.function.arguments.items() %}
+          {{- '<param name="' + name + '">' }}
+          {%- if value is string and ('<' in value or '&' in value or '\n' in value) %}
+            {{- '<![CDATA[' + value + ']]>' }}
+          {%- elif value is string %}
+            {{- value }}
+          {%- else %}
+            {{- value | tojson }}
+          {%- endif %}
+          {{- '</param>' }}
+        {%- endfor %}
+        {{- '</function>' }}
+      {%- endfor %}
+    {%- endif %}
+    {{- '<|im_end|>\n' }}
+  {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+  {{- '<|im_start|>assistant\n<think>\n' }}
+  {%- if enable_thinking is defined and not enable_thinking %}
+    {{- '\n</think>\n\n' }}
+  {%- endif %}
+{%- endif %}`;
+
 function metadata(tok: Tokenizer, draft?: Draft, large = false) {
   const eagle = draft === 'draft-eagle3',
     dspark = draft === 'draft-dspark';
@@ -174,11 +236,7 @@ function metadata(tok: Tokenizer, draft?: Draft, large = false) {
   w.bytes(new Uint8Array(types.buffer));
   array('tokenizer.ggml.merges', T.STRING, tok.model.merges.length);
   for (const pair of tok.model.merges) w.str(pair.join(' '));
-  // This checkpoint has no chat_template. Support plain text turns.
-  str(
-    'tokenizer.chat_template',
-    String.raw`{{ bos_token }}{% for m in messages %}{{ '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>\n' }}{% if enable_thinking is defined and not enable_thinking %}{{ '\n</think>\n\n' }}{% endif %}{% endif %}`
-  );
+  str('tokenizer.chat_template', tarkhChatTemplate);
   return { count, bytes: w.finish(1) };
 }
 

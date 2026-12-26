@@ -1,4 +1,4 @@
-import { prepareTarkhFiles } from './tarkh';
+import { prepareTarkhFiles, tarkhChatTemplate } from './tarkh';
 import { GGUF_SPLIT_CONFIG } from './gguf-split';
 import {
   ProxyToWorker,
@@ -1218,13 +1218,16 @@ export class Wllama {
   ): Promise<
     ChatCompletionResponse | void | AsyncIterable<ChatCompletionChunk>
   > {
-    // first, try to overlay chatTemplateKwargs
-    if (Object.keys(this.chatTemplateKwargs).length > 0) {
+    // llama.cpp uses tool_choice for the grammar but does not pass it to Jinja.
+    const tarkhChoice =
+      this.chatTemplate === tarkhChatTemplate && options.tool_choice;
+    if (tarkhChoice || Object.keys(this.chatTemplateKwargs).length > 0) {
       options = {
         ...options,
         chat_template_kwargs: {
           ...this.chatTemplateKwargs,
           ...(options.chat_template_kwargs ?? {}),
+          ...(tarkhChoice && { tool_choice: tarkhChoice }),
         },
       };
     }

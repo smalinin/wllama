@@ -124,7 +124,7 @@ export type ChatCompletionParams = {
   // tools
   tools?: ChatCompletionTool[];
   tool_choice?: ChatCompletionToolChoice;
-  // parallel_tool_calls?: boolean;
+  parallel_tool_calls?: boolean;
   // response format
   response_format?: {
     type: 'text' | 'json_object' | 'json_schema';
