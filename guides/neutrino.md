@@ -43,6 +43,23 @@ try {
 
 For longer prompts on WebGPU, try `n_batch: 256` and `n_ubatch: 256` if memory allows. For batches of at least 32 tokens, the expert kernel groups up to eight inputs per set of decoded weights. On devices with packed integer dot products, the NF4 and NF5 kernels process four inputs at a time. Smaller batches and single-token generation use the original kernel.
 
+## Quantized KV cache
+
+In the basic demo, select **Q8_0** or **Q4_0** under **KV cache** before picking the local GGUF. The default for Neutrino is F16. In JavaScript, set both cache types when loading the model.
+
+```js
+await w.loadModel([file], {
+  n_gpu_layers: 999, // use 0 for WASM CPU
+  n_ctx: 2048, n_batch: 256, n_ubatch: 256,
+  cache_type_k: 'q8_0',
+  cache_type_v: 'q8_0',
+});
+```
+
+Use `'q4_0'` for both fields to save more memory. Leave `flash_attn` on automatic. The runtime requires Flash Attention to allocate a quantized V cache. If the WebGPU adapter cannot run the Flash Attention kernel, Neutrino reads V into a temporary buffer on the GPU for regular attention. The cache stays quantized. If memory is tight during prefill, reduce `n_ubatch`.
+
+With 2048 context tokens, the full and sliding-window KV buffers together use 384 MiB for F16, 204 MiB for Q8_0 or 108 MiB for Q4_0. These figures exclude weights and temporary buffers. Check both `llama_kv_cache` entries in the log to verify the K and V formats.
+
 ## Optional recurrent draft
 
 In the basic demo select both `neutrino-2-packed.gguf` and `neutrino-2-draft.gguf` (244,742,592 bytes). File order does not matter. Select only the main file to turn speculative decoding off.

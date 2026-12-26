@@ -37,6 +37,31 @@ ${needle}
     [WLLAMA_TVQ4]  = { .type_name = \"tvq4\",   .blck_size = 256, .type_size = 132, .is_quantized = true },")
     elseif(name MATCHES "^(llama-arch|dflash|llama-kv-cache-iswa)[.]cpp$")
         include("${CMAKE_CURRENT_LIST_DIR}/../neutrino/draft.cmake")
+    elseif(name STREQUAL "llama-graph.cpp")
+        tvq_replace("const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);" [=[bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
+
+    // WebGPU Flash Attention takes a per-head mask but not an indexed relative bias.
+    if (use_flash_attn && bias && bias_idxs && !kv_rows && cparams.offload_kqv &&
+        (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_INKLING2) &&
+        (v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0) &&
+        std::strcmp(ggml_backend_dev_name(model.dev_layer(il)), "WebGPU") == 0) {
+        ggml_tensor * table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
+        ggml_tensor * dense = ggml_get_rows(ctx0, table, bias_idxs);
+        dense = ggml_reshape_4d(ctx0, dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
+        dense = ggml_permute(ctx0, dense, 2, 0, 1, 3);
+        kq_mask = ggml_add(ctx0, ggml_cast(ctx0, dense, kq_mask->type), kq_mask);
+        bias = nullptr;
+        bias_idxs = nullptr;
+
+        // Without a matching kernel, unpack V on the GPU before the regular attention transpose.
+        ggml_tensor * probe = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
+        if (!ggml_backend_dev_supports_op(model.dev_layer(il), probe)) {
+            use_flash_attn = false;
+            ggml_tensor * rows = ggml_arange(ctx0, 0.0f, float(v->ne[1]), 1.0f);
+            rows = ggml_repeat_4d(ctx0, ggml_cast(ctx0, rows, GGML_TYPE_I32), v->ne[1], v->ne[2], n_stream, 1);
+            v = ggml_get_rows(ctx0, v, rows);
+        }
+    }]=])
     elseif(name STREQUAL "eagle3.cpp")
         # Tarkh fuses normalized hidden and token inputs before the attention projections.
         tvq_replace("const int64_t n_embd_attn_input = 2 * n_embd;" [=[
@@ -157,6 +182,7 @@ ${needle}")
         PROPERTIES INCLUDE_DIRECTORIES "${dir};${CMAKE_CURRENT_SOURCE_DIR}/cpp/tarkh;${CMAKE_CURRENT_SOURCE_DIR}/cpp/neutrino;${CMAKE_CURRENT_BINARY_DIR}")
 endfunction()
 
+tvq_source(llama src/llama-graph.cpp)
 tvq_source(llama src/llama-model-loader.cpp)
 tvq_source(llama src/llama-vocab.cpp)
 tvq_source(llama src/models/eagle3.cpp)
