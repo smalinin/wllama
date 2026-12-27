@@ -79,6 +79,16 @@ import { LogLevel } from './types/types';
 import { getHFModelSource, type HuggingFaceParams } from './huggingface';
 import { WasmCompatFromCDN } from './wasm-from-cdn';
 
+export const DORY2_CHAT_PROFILE = Object.freeze({
+  temperature: 1,
+  top_p: 0.95,
+  top_k: 0,
+  min_p: 0,
+  repeat_penalty: 1,
+  reasoning_budget_tokens: 2048,
+  max_tokens: 4096,
+});
+
 export interface WllamaLogger {
   debug: typeof console.debug;
   log: typeof console.log;
@@ -384,7 +394,7 @@ export class Wllama {
 
   // note: we overlay instead of using llama-server default_template_kwargs, because we cannot transfer complex data structure via GLUE
   // overlay allow mixed data type or nested structure for kwargs
-  private chatTemplateKwargs: Record<string, any> = {};
+  private chatDefaults: Partial<ChatCompletionParams> = {};
 
   constructor(pathConfig: AssetsPathConfig, wllamaConfig: WllamaConfig = {}) {
     checkEnvironmentCompatible();
@@ -718,6 +728,17 @@ export class Wllama {
           : undefined,
         loraBlobs
       );
+      // A Dory2 slot and its checkpoints each store a large recurrent state.
+      if (
+        modelFiles.dory2 &&
+        (params.n_gpu_layers === 0 || !isSupportWebGPU())
+      ) {
+        params = {
+          ...params,
+          n_parallel: params.n_parallel ?? 1,
+          n_ctx_checkpoints: params.n_ctx_checkpoints ?? 0,
+        };
+      }
       if (modelFiles.draft?.spec_type === 'draft-dspark') {
         if (params.spec_draft_p_min) {
           throw new Error('Neutrino 2 draft requires spec_draft_p_min = 0');
@@ -824,7 +845,7 @@ export class Wllama {
         moe_disk: params.moe_disk,
         moe_cache_mib: params.moe_cache_mib,
         rpc_mem_max: rpcMemMax,
-        n_ctx: params.n_ctx ?? 1024,
+        n_ctx: params.n_ctx ?? (modelFiles.dory2 ? 5120 : 1024),
         n_threads: this.useMultiThread ? nbThreads : 1,
         n_ctx_auto: false, // not supported for now
         mmproj_path: modelFiles.mmproj
@@ -961,7 +982,21 @@ export class Wllama {
     this.loadedContextInfo = loadedCtxInfo;
     this.eogTokens = new Set(loadedCtxInfo.list_tokens_eog);
     this.mediaMarker = loadedCtxInfo.media_marker;
-    this.chatTemplateKwargs = params.default_template_kwargs ?? {};
+    this.chatDefaults = {};
+    if (modelFiles.dory2) {
+      this.chatDefaults = {
+        ...DORY2_CHAT_PROFILE,
+        reasoning_budget_tokens:
+          params.reasoning_budget_tokens ??
+          DORY2_CHAT_PROFILE.reasoning_budget_tokens,
+        chat_template_kwargs: {
+          enable_thinking: params.reasoning ?? true,
+          ...params.default_template_kwargs,
+        },
+      };
+    } else if (params.default_template_kwargs) {
+      this.chatDefaults.chat_template_kwargs = params.default_template_kwargs;
+    }
     this.logger().debug({ loadedCtxInfo });
   }
 
@@ -1221,11 +1256,12 @@ export class Wllama {
     // llama.cpp uses tool_choice for the grammar but does not pass it to Jinja.
     const tarkhChoice =
       this.chatTemplate === tarkhChatTemplate && options.tool_choice;
-    if (tarkhChoice || Object.keys(this.chatTemplateKwargs).length > 0) {
+    if (tarkhChoice || this.chatDefaults.chat_template_kwargs) {
       options = {
+        ...this.chatDefaults,
         ...options,
         chat_template_kwargs: {
-          ...this.chatTemplateKwargs,
+          ...this.chatDefaults.chat_template_kwargs,
           ...(options.chat_template_kwargs ?? {}),
           ...(tarkhChoice && { tool_choice: tarkhChoice }),
         },

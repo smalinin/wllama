@@ -1,6 +1,6 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { Wllama } from '../wllama';
-import { makeFakeDory2 } from './fake-gguf';
+import { makeFakeDory2, makeFakeModel } from './fake-gguf';
 
 test.each([2, 4])(
   'Dory2 reuses physical weights for %i passes',
@@ -38,3 +38,56 @@ test.each([2, 4])(
     }
   }
 );
+
+test('Dory2 chat reserves tokens for the answer and respects overrides', async () => {
+  const w = new Wllama({ default: '/src/wasm/wllama.wasm' });
+  w.setCompat(null);
+  try {
+    await w.loadModel([makeFakeDory2()], { n_gpu_layers: 0, n_threads: 2 });
+    expect(w.getLoadedContextInfo().n_ctx).toBe(5120);
+    // Inspect the request before the zero-weight model starts generation.
+    const send = vi
+      .spyOn(w as any, 'createCompletionImpl')
+      .mockResolvedValue({});
+    const messages = [{ role: 'user' as const, content: 'abc' }];
+    await w.createChatCompletion({ messages });
+    expect(send.mock.calls[0][0]).toMatchObject({
+      temperature: 1,
+      top_p: 0.95,
+      top_k: 0,
+      min_p: 0,
+      repeat_penalty: 1,
+      reasoning_budget_tokens: 2048,
+      max_tokens: 4096,
+      chat_template_kwargs: { enable_thinking: true },
+    });
+    const overrides = {
+      messages,
+      temperature: 0,
+      reasoning_budget_tokens: 0,
+      max_tokens: 16,
+      chat_template_kwargs: { enable_thinking: false },
+      stream: true as const,
+      onData: () => {},
+    };
+    await w.createChatCompletion(overrides);
+    expect(send.mock.calls[1][0]).toMatchObject(overrides);
+    await w.createCompletion({ prompt: 'abc' });
+    expect(send.mock.calls[2][0]).toEqual({ prompt: 'abc', stream: false });
+
+    await w.exit();
+    const model = makeFakeModel({
+      nEmbd: 64,
+      nLayer: 2,
+      nHead: 4,
+      nFf: 128,
+      shardSize: 1048576,
+    });
+    await w.loadModel(model, { n_gpu_layers: 0, n_threads: 2 });
+    expect(w.getLoadedContextInfo().n_ctx).toBe(1024);
+    await w.createChatCompletion({ messages });
+    expect(send.mock.calls[3][0]).toEqual({ messages, stream: false });
+  } finally {
+    await w.exit();
+  }
+});

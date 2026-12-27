@@ -138,7 +138,7 @@ export const MMPROJ_FILE_NAME = 'mmproj.gguf';
 export const DRAFT_FILE_NAME = 'draft.gguf';
 
 export type GgufRole =
-  | { role: 'model'; neutrino?: boolean }
+  | { role: 'model'; neutrino?: boolean; dory2?: boolean }
   | { role: 'mmproj' }
   | { role: 'lora' }
   | { role: 'draft'; spec_type: string };
@@ -156,6 +156,7 @@ export const classifyGguf = async (blob: Blob): Promise<GgufRole> => {
   }
   if (info.arch === 'clip') return { role: 'mmproj' };
   if (info.type === 'adapter') return { role: 'lora' };
+  if (info.arch === 'dory2') return { role: 'model', dory2: true };
   if (info.arch === 'dflash') {
     const recurrent =
       info.tensorNames.includes('rec_norm.weight') &&
@@ -191,12 +192,14 @@ export const prepareBlobs = async (
   lorasInp: Blob[] = []
 ): Promise<{
   llm: ModelShard[];
+  dory2: boolean;
   mmproj: ModelShard | null;
   draft: (ModelShard & { spec_type: string }) | null;
   loras: ModelShard[];
   all: ModelShard[];
 }> => {
   const blobs: Blob[] = [];
+  let dory2 = false;
   let blobMmproj: Blob | null = null;
   let draft: { blob: Blob; spec_type: string } | null = null;
   const blobLoras: Blob[] = [...lorasInp];
@@ -225,6 +228,7 @@ export const prepareBlobs = async (
     } else if (r.neutrino) {
       blobs.push(...(await neutrinoShards(blob)));
     } else {
+      if (r.dory2) dory2 = true;
       blobs.push(blob);
     }
   }
@@ -263,6 +267,7 @@ export const prepareBlobs = async (
 
   return {
     llm,
+    dory2,
     mmproj,
     draft: draftShard,
     loras,

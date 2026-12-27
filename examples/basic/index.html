@@ -44,6 +44,9 @@
   </select><br><br>
   Prompt: <input id="input_prompt" value="Once upon a time," /><br/>
   Number of tokens: <input id="input_n_predict" value="50" type="number" /><br/>
+  <label id="dory_profile" hidden>
+    Dory2 reasoning budget: <input id="dory_budget" type="number" min="0" step="1" /> tokens (included in total)<br/>
+  </label>
   <button id="btn_run_cmpl">Run completions</button>
   <br/>
   <br/>
@@ -63,7 +66,7 @@
   Cosine distance = <span id="output_embd"></span>
 
   <script type="module">
-    import { Wllama } from '../../esm/index.js';
+    import { DORY2_CHAT_PROFILE, Wllama } from '../../esm/index.js';
 
     const CONFIG_PATHS = {
       default: '../../esm/wasm/wllama.wasm',
@@ -138,25 +141,56 @@
       } else {
         await wllama.loadModelFromUrl(modelUrl);
       }
+      const dory2 = wllama.getModelMetadata().meta['general.architecture'] === 'dory2';
+      if (dory2) {
+        document.getElementById('dory_profile').hidden = false;
+        elemDoryBudget.value = DORY2_CHAT_PROFILE.reasoning_budget_tokens;
+        elemNPredict.value = DORY2_CHAT_PROFILE.max_tokens;
+      }
       setCmplDisable(false);
 
       elemBtnCompletions.onclick = async () => {
         setCmplDisable(true);
         elemOutputCmpl.textContent = '';
         try {
-          await wllama.createCompletion({
-            prompt: elemInput.value,
-            max_tokens: parseInt(elemNPredict.value),
-            temperature: 0.5,
-            top_k: 40,
-            top_p: 0.9,
-            stream: true,
-            onData: (chunk) => {
-              const txt = chunk.choices[0].text;
-              elemOutputCmpl.textContent += txt;
-            },
-          });
+          const max_tokens = parseInt(elemNPredict.value);
+          if (dory2) {
+            const budget = elemDoryBudget.valueAsNumber;
+            if (!Number.isInteger(budget) || budget < 0 || !(budget < max_tokens)) {
+              throw new Error('Use a non-negative reasoning budget below the total token limit.');
+            }
+            elemOutputCmpl.textContent = 'Generating...';
+            let answer = '';
+            await wllama.createChatCompletion({
+              messages: [{ role: 'user', content: elemInput.value }],
+              max_tokens,
+              reasoning_budget_tokens: budget,
+              chat_template_kwargs: { enable_thinking: budget > 0 },
+              stream: true,
+              onData: (chunk) => {
+                const text = chunk.choices[0]?.delta?.content;
+                if (text) {
+                  answer += text;
+                  elemOutputCmpl.textContent = answer;
+                }
+              },
+            });
+            if (!answer.trim()) elemOutputCmpl.textContent = 'No final answer. Check the token limits.';
+          } else {
+            await wllama.createCompletion({
+              prompt: elemInput.value,
+              max_tokens,
+              temperature: 0.5,
+              top_k: 40,
+              top_p: 0.9,
+              stream: true,
+              onData: (chunk) => {
+                elemOutputCmpl.textContent += chunk.choices[0].text;
+              },
+            });
+          }
         } catch (ex) {
+          elemOutputCmpl.textContent = ex.message;
           console.error(ex);
           console.error(ex.stack);
           alert('Error: ' + ex.message);
@@ -203,6 +237,7 @@
     const elemBtnStartCmpl = document.getElementById('btn_start_cmpl');
     const elemBtnPickFile = document.getElementById('btn_pick_file');
     const elemInput = document.getElementById('input_prompt');
+    const elemDoryBudget = document.getElementById('dory_budget');
     const elemNPredict = document.getElementById('input_n_predict');
     const elemBtnCompletions = document.getElementById('btn_run_cmpl');
     const elemOutputCmpl = document.getElementById('output_cmpl');
@@ -217,6 +252,7 @@
     const setCmplDisable = (disabled) => {
       elemInput.disabled = disabled;
       elemNPredict.disabled = disabled;
+      elemDoryBudget.disabled = disabled;
       elemBtnCompletions.disabled = disabled;
     };
     const setEmbdDisable = (disabled) => {

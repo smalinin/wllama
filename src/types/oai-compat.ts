@@ -134,6 +134,8 @@ export type ChatCompletionParams = {
   user?: string;
   // llama-server-specific
   chat_template_kwargs?: Record<string, any>;
+  reasoning_budget_tokens?: number;
+  repeat_penalty?: number;
   cache_prompt?: boolean;
   return_tokens?: boolean;
   timings_per_token?: boolean;
