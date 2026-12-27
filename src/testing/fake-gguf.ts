@@ -7,6 +7,7 @@ const T_U16 = 2;
 const T_U32 = 4;
 const T_I32 = 5;
 const T_F32 = 6;
+const T_BOOL = 7;
 const T_STRING = 8;
 const T_ARRAY = 9;
 const GGML_F32 = 0;
@@ -316,4 +317,109 @@ export const makeGgufHeader = (p: {
     offset += pad(32 * 4);
   }
   return new Blob([w.finish() as BlobPart]);
+};
+
+// Zero weights exercise the Dory2 graph with 64-wide keys and 32-wide values.
+export const makeFakeDory2 = () => {
+  const w = new Writer();
+  const tokens = ['<unk>', '<s>', '</s>', '\u2581', 'a', 'b', 'c', 'd'];
+  const kv: Record<string, number | string> = {
+    context_length: 256,
+    embedding_length: 128,
+    block_count: 4,
+    feed_forward_length: 256,
+    'attention.head_count': 2,
+    'attention.head_count_kv': 1,
+    input_layer_count: 1,
+    recurrent_layer_count: 2,
+    output_layer_count: 1,
+    num_loops: 4,
+    layer_pattern: 'MM*-',
+    recurrent_kv_cache_mode: 'per_loop',
+    'loop_conditioning.hidden_size': 16,
+    'loop_conditioning.max_loops': 4,
+    loop_adapter_rank: 0,
+    'ssm.conv_kernel': 4,
+    'ssm.inner_size': 128,
+    'ssm.state_size': 64,
+    'ssm.time_step_rank': 4,
+    'ssm.group_count': 2,
+    'ssm.householder_count': 3,
+  };
+  const tensors: Record<string, number[]> = {};
+  const weight = (name: string, ...dims: number[]) => {
+    tensors[name + '.weight'] = dims;
+  };
+  const linear = (name: string, n: number, m: number) => {
+    weight(name, n, m);
+    tensors[name + '.bias'] = [m];
+  };
+  weight('token_embd', 128, tokens.length);
+  weight('output_norm', 128);
+  weight('output', 128, tokens.length);
+  linear('loop_cond_up', 32, 16);
+  linear('loop_cond_down', 16, 16);
+  for (const name of ['entry_gamma', 'entry_beta', 'exit_gate'])
+    linear('loop_' + name, 16, 128);
+  linear('state_update', 128, 128);
+  weight('loop_entry_norm', 128);
+  weight('state_alpha', 128);
+  for (let i = 0; i < 4; i++) {
+    const p = 'blk.' + i + '.';
+    weight(p + 'attn_norm', 128);
+    if (i > 0) {
+      for (const name of ['gamma', 'beta', 'gate'])
+        linear(p + 'loop_' + name, 16, 128);
+    }
+    if (i === 3) {
+      weight(p + 'ffn_up', 128, 256);
+      weight(p + 'ffn_down', 256, 128);
+      continue;
+    }
+    weight(p + 'attn_q', 128, 128);
+    for (const name of ['attn_k', 'attn_v'])
+      weight(p + name, 128, i === 2 ? 64 : 384);
+    if (i === 2) {
+      weight(p + 'attn_output', 128, 128);
+      continue;
+    }
+    weight(p + 'attn_gate', 128, 128);
+    weight(p + 'ssm_alpha', 128, 4);
+    weight(p + 'ssm_beta', 128, 12);
+    tensors[p + 'ssm_a'] = [4];
+    tensors[p + 'ssm_dt.bias'] = [4];
+    weight(p + 'ssm_conv1d', 4, 896);
+    weight(p + 'ssm_norm', 128);
+    weight(p + 'ssm_out', 128, 128);
+  }
+  w.u32(GGUF_MAGIC);
+  w.u32(3);
+  w.u64(Object.keys(tensors).length);
+  w.u64(Object.keys(kv).length + 7);
+  w.kv('general.architecture', T_STRING, () => w.str('dory2'));
+  for (const [k, v] of Object.entries(kv)) {
+    if (typeof v === 'string') w.kv('dory2.' + k, T_STRING, () => w.str(v));
+    else w.kv('dory2.' + k, T_U32, () => w.u32(v));
+  }
+  w.kv('dory2.attention.layer_norm_rms_epsilon', T_F32, () => w.f32(1e-5));
+  w.kv('dory2.loop_input_mixing', T_BOOL, () => w.bytes(Uint8Array.of(0)));
+  w.kv('tokenizer.ggml.model', T_STRING, () => w.str('llama'));
+  w.array('tokenizer.ggml.tokens', T_STRING, tokens, w.str.bind(w));
+  w.array('tokenizer.ggml.scores', T_F32, tokens, () => w.f32(0));
+  w.array(
+    'tokenizer.ggml.token_type',
+    T_I32,
+    [2, 3, 3, 1, 1, 1, 1, 1],
+    w.i32.bind(w)
+  );
+  let offset = 0;
+  for (const [name, dims] of Object.entries(tensors)) {
+    w.str(name);
+    w.u32(dims.length);
+    dims.forEach((n) => w.u64(n));
+    w.u32(GGML_F32);
+    w.u64(offset);
+    offset += pad(tensorSize(dims, GGML_F32));
+  }
+  return new Blob([w.finish() as BlobPart, new Uint8Array(offset)]);
 };

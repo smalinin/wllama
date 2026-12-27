@@ -1089,6 +1089,8 @@ struct wllama_context
         throw app_exception("kv_overrides_keys and kv_overrides_vals must have the same length");
       for (size_t i = 0; i < keys.size(); i++)
         params.kv_overrides.push_back(parse_kv_override(keys[i], vals[i]));
+      if (!params.kv_overrides.empty())
+        params.kv_overrides.push_back({}); // llama.cpp requires an empty key at the end
     }
 
     // reasoning

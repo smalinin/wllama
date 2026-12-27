@@ -35,6 +35,12 @@
     <option value="">Default</option>
     <option value="q8_0">Q8_0</option>
     <option value="q4_0">Q4_0</option>
+  </select>
+  <label for="dory_loops">Dory2 passes</label>
+  <select id="dory_loops">
+    <option value="">From GGUF</option>
+    <option value="2">2</option>
+    <option value="4">4</option>
   </select><br><br>
   Prompt: <input id="input_prompt" value="Once upon a time," /><br/>
   Number of tokens: <input id="input_n_predict" value="50" type="number" /><br/>
@@ -118,13 +124,17 @@
       if (files) {
         const device = document.getElementById('device');
         const cache = document.getElementById('kv_cache');
+        const loops = document.getElementById('dory_loops');
         const options = { n_gpu_layers: Number(device.value) };
+        if (loops.value) {
+          options.kv_overrides = { 'dory2.num_loops': 'int:' + loops.value };
+        }
         if (cache.value) {
           options.cache_type_k = cache.value;
           options.cache_type_v = cache.value;
         }
         await wllama.loadModel(Array.from(files), options);
-        device.disabled = cache.disabled = true;
+        device.disabled = cache.disabled = loops.disabled = true;
       } else {
         await wllama.loadModelFromUrl(modelUrl);
       }

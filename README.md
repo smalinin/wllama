@@ -54,6 +54,7 @@ Demo:
 
 See [MiniCPM5 Tarkh-v2 and v2-L in Chrome and Firefox](guides/tarkh.md) for the local TVQ build, device selection and tests.
 See [Neutrino 2 packed GGUF](guides/neutrino.md) for local WebGPU and WASM inference.
+See [NVIDIA Dory2 4B](guides/dory2.md) for local GGUF inference with two or four passes.
 
 ### Use Wllama inside React Typescript project
 

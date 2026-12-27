@@ -80,12 +80,13 @@ endif()
 add_compile_options(${WLLAMA_COMPILE_OPTIONS})
 add_link_options(${WLLAMA_LINK_OPTIONS})
 
-add_subdirectory(llama.cpp)
+include(cpp/dory2/patch.cmake)
+add_subdirectory("${WLLAMA_LLAMA_DIR}" llama.cpp)
 include(cpp/tarkh/patch.cmake)
 
 # rpc workers: ggml-rpc talks to the wasm instances of other workers (cpp/wllama-rpc-transport.cpp), not to TCP sockets
 if (TARGET ggml-rpc)
-    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/ggml/src/ggml-rpc/transport.cpp
+    set_source_files_properties(${WLLAMA_LLAMA_DIR}/ggml/src/ggml-rpc/transport.cpp
         TARGET_DIRECTORY ggml-rpc
         PROPERTIES HEADER_FILE_ONLY ON)
     target_sources(ggml-rpc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cpp/wllama-rpc-transport.cpp)
@@ -93,7 +94,7 @@ endif()
 
 if (NOT WLLAMA_COMPAT)
     # relaxed SIMD only for the hand-written ggml kernels; on the whole build, clang also emits relaxed madd/min/max, which give different results on x86 and ARM
-    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/ggml/src/ggml-cpu/arch/wasm/quants.c
+    set_source_files_properties(${WLLAMA_LLAMA_DIR}/ggml/src/ggml-cpu/arch/wasm/quants.c
         TARGET_DIRECTORY ggml-cpu
         PROPERTIES COMPILE_OPTIONS -mrelaxed-simd)
 endif()
@@ -175,7 +176,7 @@ target_compile_options(llama PRIVATE -Os)
 target_compile_options(mtmd PRIVATE -Os)
 target_compile_options(wllama PRIVATE -Os)
 # samplers loop over the whole vocab on each token
-set_source_files_properties(llama.cpp/src/llama-sampler.cpp TARGET_DIRECTORY llama PROPERTIES COMPILE_OPTIONS -O3)
+set_source_files_properties("${WLLAMA_LLAMA_DIR}/src/llama-sampler.cpp" TARGET_DIRECTORY llama PROPERTIES COMPILE_OPTIONS -O3)
 set_source_files_properties(llama.cpp/common/sampling.cpp PROPERTIES COMPILE_OPTIONS -O3)
 # image resize
 set_source_files_properties(llama.cpp/tools/mtmd/mtmd-image.cpp TARGET_DIRECTORY mtmd PROPERTIES COMPILE_OPTIONS -O3)
