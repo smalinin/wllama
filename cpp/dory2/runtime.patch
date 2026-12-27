@@ -254,7 +254,29 @@
          ggml_webgpu_hash_combine(seed, key.kda);
          ggml_webgpu_hash_combine(seed, key.replay);
          ggml_webgpu_hash_combine(seed, key.replay_split);
-@@ -2063,7 +2067,9 @@
+@@ -1082,10 +1086,12 @@
+     int       vectorized;
+     int       use_subgroup_matrix;
+     bool      src_overlap;
++    uint32_t  prefill_tile;
+
+     bool operator==(const ggml_webgpu_mul_mat_pipeline_key & other) const {
+         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
+-               use_subgroup_matrix == other.use_subgroup_matrix && src_overlap == other.src_overlap;
++               use_subgroup_matrix == other.use_subgroup_matrix && src_overlap == other.src_overlap &&
++               prefill_tile == other.prefill_tile;
+     }
+ };
+
+@@ -1097,6 +1103,7 @@
+         ggml_webgpu_hash_combine(seed, key.vectorized);
+         ggml_webgpu_hash_combine(seed, key.use_subgroup_matrix);
+         ggml_webgpu_hash_combine(seed, key.src_overlap);
++        ggml_webgpu_hash_combine(seed, key.prefill_tile);
+         return seed;
+     }
+ };
+@@ -2063,7 +2070,9 @@
          ggml_webgpu_gated_delta_net_pipeline_key key = {};
          key.type                                     = context.dst->type;
          key.s_v                                      = (int) context.src2->ne[0];
@@ -265,7 +287,7 @@
          key.fused_cache                              = context.dst_fuse != nullptr;
          key.replay                                   = context.dst->src[6] != nullptr;
          key.replay_split =
-@@ -2103,6 +2109,11 @@
+@@ -2103,6 +2112,11 @@
              variant += "_replay";
          }
 
@@ -276,6 +298,77 @@
 +        defines.push_back("S_K=" + std::to_string(key.s_k) + "u");
          defines.push_back("S_V=" + std::to_string(key.s_v) + "u");
          defines.push_back("WG_SIZE=" + std::to_string(key.s_v) + "u");
+
+@@ -2535,6 +2549,14 @@
+         key.use_subgroup_matrix = context.supports_subgroup_matrix;
+         key.src_overlap         = src_overlap;
+
++        // Dory2 projections. Small batches include the prefix before a chat checkpoint.
++        const bool k_quant = key.src0_type >= GGML_TYPE_Q2_K && key.src0_type <= GGML_TYPE_Q6_K;
++        if (!key.use_subgroup_matrix && !src_overlap && context.vendor == "nvidia" && context.max_wg_size >= 256 &&
++            (k_quant || key.src0_type == GGML_TYPE_Q8_0) && key.src1_type == GGML_TYPE_F32 &&
++            (context.src0->ne[0] == 3072 || context.src0->ne[1] == 3072)) {
++            key.prefill_tile = context.dst->ne[1] <= 16 ? 1 : 4;
++        }
++
+         auto it = mul_mat_fast_pipelines.find(key);
+         if (it != mul_mat_fast_pipelines.end()) {
+             return it->second;
+@@ -2637,9 +2659,18 @@
+             tile_k = is_quant ? WEBGPU_MUL_MAT_REG_TILE_K_QUANT : WEBGPU_MUL_MAT_REG_TILE_K_FLOAT;
+         }
+
++        const uint32_t tile_m = key.prefill_tile ? key.prefill_tile : WEBGPU_MUL_MAT_TILE_M;
++        const uint32_t tile_n = key.prefill_tile ? key.prefill_tile : WEBGPU_MUL_MAT_TILE_N;
++        const uint32_t wg_m = key.prefill_tile ? 16 : WEBGPU_MUL_MAT_WG_SIZE_M;
++        const uint32_t wg_n = key.prefill_tile ? 16 : WEBGPU_MUL_MAT_WG_SIZE_N;
++        if (key.prefill_tile) {
++            defines.push_back("PAD_QUANT_TILE");
++            variant += "_prefill_" + std::to_string(key.prefill_tile);
++        }
++
+         // Tiles
+-        defines.push_back("TILE_M=" + std::to_string(WEBGPU_MUL_MAT_TILE_M) + "u");
+-        defines.push_back("TILE_N=" + std::to_string(WEBGPU_MUL_MAT_TILE_N) + "u");
++        defines.push_back("TILE_M=" + std::to_string(tile_m) + "u");
++        defines.push_back("TILE_N=" + std::to_string(tile_n) + "u");
+
+         // Subgroup matrix specifics
+         if (key.use_subgroup_matrix) {
+@@ -2666,8 +2697,8 @@
+         }
+
+         if (!key.use_subgroup_matrix) {
+-            defines.push_back("WORKGROUP_SIZE_M=" + std::to_string(WEBGPU_MUL_MAT_WG_SIZE_M) + "u");
+-            defines.push_back("WORKGROUP_SIZE_N=" + std::to_string(WEBGPU_MUL_MAT_WG_SIZE_N) + "u");
++            defines.push_back("WORKGROUP_SIZE_M=" + std::to_string(wg_m) + "u");
++            defines.push_back("WORKGROUP_SIZE_N=" + std::to_string(wg_n) + "u");
+             defines.push_back("TILE_K=" + std::to_string(tile_k) + "u");
+         }
+
+@@ -2675,8 +2706,8 @@
+
+         auto decisions                 = std::make_shared<ggml_webgpu_mul_mat_shader_decisions>();
+         decisions->tile_k              = tile_k;
+-        decisions->tile_m              = WEBGPU_MUL_MAT_TILE_M;
+-        decisions->tile_n              = WEBGPU_MUL_MAT_TILE_N;
++        decisions->tile_m              = tile_m;
++        decisions->tile_n              = tile_n;
+         decisions->use_subgroup_matrix = key.use_subgroup_matrix;
+         if (key.use_subgroup_matrix) {
+             decisions->subgroup_m        = WEBGPU_MUL_MAT_SUBGROUP_M;
+@@ -2685,9 +2716,9 @@
+             decisions->subgroup_matrix_n = WEBGPU_MUL_MAT_SUBGROUP_MATRIX_N;
+             decisions->wg_size           = context.max_subgroup_size;
+         } else {
+-            decisions->wg_size_m       = WEBGPU_MUL_MAT_WG_SIZE_M;
+-            decisions->wg_size_n       = WEBGPU_MUL_MAT_WG_SIZE_N;
+-            decisions->wg_size         = WEBGPU_MUL_MAT_WG_SIZE_M * WEBGPU_MUL_MAT_WG_SIZE_N;
++            decisions->wg_size_m       = wg_m;
++            decisions->wg_size_n       = wg_n;
++            decisions->wg_size         = wg_m * wg_n;
+             decisions->mul_mat_wg_size = WEBGPU_MUL_MAT_WG_SIZE;
+         }
 
 --- a/ggml/src/ggml-webgpu/ggml-webgpu.cpp
 +++ b/ggml/src/ggml-webgpu/ggml-webgpu.cpp
@@ -1016,3 +1109,89 @@
  struct llama_model_llama : public llama_model_base {
      llama_model_llama(const struct llama_model_params & params) : llama_model_base(params) {}
      void load_arch_hparams(llama_model_loader & ml) override;
+--- a/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_decls.tmpl
++++ b/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_decls.tmpl
+@@ -10,6 +10,15 @@
+ #else
+ #define SHMEM_ELEM_TYPE f16
+ #endif
++
++// Offset successive 32-element rows by one bank on NVIDIA.
++fn tile_index(i: u32) -> u32 {
++#ifdef PAD_QUANT_TILE
++    return i + (i / 32u) * 2u;
++#else
++    return i;
++#endif
++}
+
+ #ifdef VEC
+ #define VEC_SIZE 4
+@@ -34,7 +43,7 @@
+ #define SRC1_TYPE SRC1_INNER_TYPE
+
+ fn store_shmem(val: SHMEM_ELEM_TYPE, idx: u32) {
+-    shmem[idx] = val;
++    shmem[tile_index(idx)] = val;
+ }
+ #endif // SCALAR
+
+@@ -260,7 +269,7 @@
+             for (var j = 0u; j < BYTES_PER_THREAD / BYTES_PER_INNER_LOOP; j += 1) {
+                 let q_byte_offset = block_byte_base + 2u + block_offset * BYTES_PER_THREAD + j * BYTES_PER_INNER_LOOP;
+                 let q_packed = load_u32_at_src0(q_byte_offset);
+-                dequant_q8_0_packed_to_shmem(q_packed, d, shmem_idx + j * BYTES_PER_INNER_LOOP);
++                dequant_q8_0_packed_to_shmem(q_packed, d, tile_index(shmem_idx + j * BYTES_PER_INNER_LOOP));
+             }
+ #endif // INIT_SRC0_SHMEM_Q8_0
+
+@@ -351,7 +360,8 @@
+ const BLOCK_SIZE = 256u;
+ const NQ = 4u;
+
+-fn store_shmem_kquants(val: vec4<f16>, idx: u32) {
++fn store_shmem_kquants(val: vec4<f16>, offset: u32) {
++    let idx = tile_index(offset);
+     shmem[idx] = val.x;
+     shmem[idx + 1] = val.y;
+     shmem[idx + 2] = val.z;
+--- a/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
++++ b/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
+@@ -63,7 +63,11 @@
+ const TILE_SRC0_SHMEM = TILE_K * WORKGROUP_SIZE_M * TILE_M;
+ const TILE_SRC1_SHMEM = TILE_K * WORKGROUP_SIZE_N * TILE_N;
+
++#ifdef PAD_QUANT_TILE
++var<workgroup> shmem: array<f16, (TILE_SRC0_SHMEM + TILE_SRC1_SHMEM) / 32u * 34u>;
++#else
+ var<workgroup> shmem: array<f16, TILE_SRC0_SHMEM + TILE_SRC1_SHMEM>;
++#endif
+
+ @compute @workgroup_size(TOTAL_WORKGROUP_SIZE)
+ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
+@@ -120,19 +124,23 @@
+
+         workgroupBarrier();
+
++#ifdef PAD_QUANT_TILE
++        let k_end = TILE_K;
++#else
+         let k_end = min(TILE_K, params.k - k_outer);
++#endif
+
+         for (var k_inner = 0u; k_inner < k_end; k_inner++) {
+             var src0_tile: array<f16, TILE_M>;
+             for (var tm = 0u; tm < TILE_M; tm++) {
+                 let src0_m = local_m * TILE_M + tm;
+                 let src0_idx = k_inner + src0_m * TILE_K;
+-                src0_tile[tm] = shmem[src0_idx];
++                src0_tile[tm] = shmem[tile_index(src0_idx)];
+             }
+             for (var tn = 0u; tn < TILE_N; tn++) {
+                 let src1_n = local_n * TILE_N + tn;
+                 let src1_idx = src1_n * TILE_K + k_inner;
+-                let src1_val = shmem[TILE_SRC0_SHMEM + src1_idx];
++                let src1_val = shmem[tile_index(TILE_SRC0_SHMEM + src1_idx)];
+                 for (var tm = 0u; tm < TILE_M; tm++) {
+                       acc[tm][tn] += f32(src0_tile[tm]) * f32(src1_val);
+                 }
