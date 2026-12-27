@@ -401,14 +401,18 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
     q = ggml_reshape_4d(ctx0, section(kd, 1, m*(vd + kd)), sk, hk, nt, ns);
     k = build_gdn_l2_norm(ctx0, k, 1e-6f);
     q = build_gdn_l2_norm(ctx0, q, 1e-6f);
-    q = ggml_reshape_4d(ctx0, q, kd, 1, nt, ns);
-    q = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, q, kd, m, nt, ns), sk, hk, m*nt, ns);
-    const auto repeat_heads = [&](ggml_tensor * x) {
-        x = ggml_reshape_4d(ctx0, x, sk, 1, hk, m*nt*ns);
-        return ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, x, sk, hv/hk, hk, m*nt*ns), sk, hv, m*nt, ns);
-    };
-    q = repeat_heads(q);
-    k = repeat_heads(k);
+    // Three state updates share one query. Only the last update needs an output.
+    const bool compact = sk == 64 && sv == 32 && m == 3;
+    if (!compact) {
+        q = ggml_reshape_4d(ctx0, q, kd, 1, nt, ns);
+        q = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, q, kd, m, nt, ns), sk, hk, m*nt, ns);
+        const auto repeat_heads = [&](ggml_tensor * x) {
+            x = ggml_reshape_4d(ctx0, x, sk, 1, hk, m*nt*ns);
+            return ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, x, sk, hv/hk, hk, m*nt*ns), sk, hv, m*nt, ns);
+        };
+        q = repeat_heads(q);
+        k = repeat_heads(k);
+    }
 
     auto * a = ggml_add(ctx0, build_lora_mm(l.ssm_alpha, cur), l.ssm_dt);
     auto * g = ggml_mul(ctx0, ggml_softplus(ctx0, a), l.ssm_a);
@@ -419,11 +423,13 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
     auto result = build_delta_net(q, k, v, g, b, state);
     auto * out = result.first;
     state = result.second;
-    out = ggml_view_4d(ctx0, out, sv, hv, nt, ns, out->nb[1], m*out->nb[2], out->nb[3], (m - 1)*out->nb[2]);
+    if (!compact) {
+        out = ggml_view_4d(ctx0, out, sv, hv, nt, ns, out->nb[1], m*out->nb[2], out->nb[3], (m - 1)*out->nb[2]);
+    }
     const size_t offset = inp->mctx->get_head()*hparams.n_embd_s()*ggml_element_size(state_all);
     auto * dst = ggml_view_2d(ctx0, state_all, hparams.n_embd_s(), ns, state_all->nb[1], offset);
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, dst));
-    out = ggml_cont_2d(ctx0, out, vd, n_tokens);
+    out = compact ? ggml_reshape_2d(ctx0, out, vd, n_tokens) : ggml_cont_2d(ctx0, out, vd, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, z));
     out = ggml_reshape_3d(ctx0, out, vd/hk, hk, n_tokens);
     out = ggml_rms_norm(ctx0, out, hparams.f_norm_rms_eps);
