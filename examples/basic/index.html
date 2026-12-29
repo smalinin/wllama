@@ -24,7 +24,7 @@
 
   <h2>Completions</h2>
   <button id="btn_start_cmpl">Load test model</button> Test model: <span id="cmpl_model"></span><br/>
-  <label for="btn_pick_file">Or, pick local GGUF files or MiniCPM5 Tarkh-v2 or v2-L with an optional DSpark .dspk or EAGLE-3 .pack</label>
+  <label for="btn_pick_file">Or, pick local GGUF files, Qwen4 M with qwen4_ple.tarkh and an optional DFlash-2 GGUF, or MiniCPM5 Tarkh-v2 or v2-L with an optional DSpark .dspk or EAGLE-3 .pack</label>
   <input type="file" id="btn_pick_file" name="btn_pick_file" accept=".gguf,.tarkh,.pack,.dspk" multiple>
   <select id="device" aria-label="Local model device">
     <option value="999">WebGPU (automatic fallback)</option>
@@ -35,6 +35,13 @@
     <option value="">Default</option>
     <option value="q8_0">Q8_0</option>
     <option value="q4_0">Q4_0</option>
+  </select>
+  <label><input id="ple_ram" type="checkbox" checked /> Preload Qwen4 PLE in RAM (+5.1 GiB)</label>
+  <label for="indexer_top_k">Qwen4 indexer top-k</label>
+  <select id="indexer_top_k">
+    <option value="">From model</option>
+    <option value="2048">2048</option>
+    <option value="4096">4096</option>
   </select>
   <label for="dory_loops">Dory2 passes</label>
   <select id="dory_loops">
@@ -128,7 +135,20 @@
         const device = document.getElementById('device');
         const cache = document.getElementById('kv_cache');
         const loops = document.getElementById('dory_loops');
-        const options = { n_gpu_layers: Number(device.value) };
+        const ple = document.getElementById('ple_ram');
+        const indexer = document.getElementById('indexer_top_k');
+        const qwen4 = Array.from(files).filter((f) => /\.tarkh$/i.test(f.name)).length === 2;
+        const gpu = Number(device.value);
+        const options = {
+          n_gpu_layers: gpu,
+          tarkh_ple_in_ram: ple.checked,
+          tarkh_indexer_top_k: Number(indexer.value) || undefined,
+          ...(qwen4 && indexer.value && { n_ctx: 4096 }),
+          ...(qwen4 && (gpu || indexer.value) && {
+            n_batch: gpu ? 512 : 128,
+            n_ubatch: gpu ? 512 : 64,
+          }),
+        };
         if (loops.value) {
           options.kv_overrides = { 'dory2.num_loops': 'int:' + loops.value };
         }
@@ -137,7 +157,7 @@
           options.cache_type_v = cache.value;
         }
         await wllama.loadModel(Array.from(files), options);
-        device.disabled = cache.disabled = loops.disabled = true;
+        device.disabled = cache.disabled = loops.disabled = ple.disabled = indexer.disabled = true;
       } else {
         await wllama.loadModelFromUrl(modelUrl);
       }

@@ -10,6 +10,10 @@ export interface LoadModelParams {
   // keep the token embedding on the GPU only, not also on the CPU, when all layers are on the GPU (default: true)
   // this saves its size in page memory; on a model with a separate output layer, it uses this size more GPU memory
   token_embd_on_gpu?: boolean;
+  // Qwen4 Tarkh: preload PLE in worker RAM (about 5.1 GiB). Default: true.
+  tarkh_ple_in_ram?: boolean;
+  // Qwen4 Tarkh: attention indexer token budget. Defaults to the model's indexer_budget.
+  tarkh_indexer_top_k?: 2048 | 4096;
   // MoE models: keep the experts on the CPU, same as --cpu-moe of llama.cpp (default: false). Not used with rpc workers
   moe_cpu?: boolean;
   // MoE models: experimental, read the experts from the model files on demand, they are not kept in memory (default: false)

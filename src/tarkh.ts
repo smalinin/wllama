@@ -5,6 +5,7 @@ import {
   type Piece,
   type Layout,
   layout,
+  readHeader,
   shards,
   virtualShard,
 } from './gguf-split';
@@ -12,6 +13,7 @@ export { virtualShard } from './gguf-split';
 
 // In-memory GGUF views only. The private types must match cpp/tarkh.
 const formats = {
+  tvq1p5_2d: [-1, 48, 16],
   tvq2: [136, 64, 32],
   tvq2p5: [137, 80, 64],
   tvq3: [138, 96, 128],
@@ -36,6 +38,7 @@ type Tensor = {
   scale: Span;
 };
 type Manifest = {
+  recipe?: { v21_recipe?: string };
   format: string;
   version: number;
   model_type: string;
@@ -121,6 +124,42 @@ export const tarkhChatTemplate: string = String.raw`{{- bos_token }}
   {%- endif %}
 {%- endif %}`;
 
+function metadataWriter() {
+  const w = new Writer();
+  let count = 0;
+  function key(k: string, type: T) {
+    count++;
+    w.str(k);
+    w.u32(type);
+  }
+  function str(k: string, v: string) {
+    key(k, T.STRING);
+    w.str(v);
+  }
+  function uint(k: string, v: number) {
+    key(k, T.UINT32);
+    w.u32(v);
+  }
+  function flag(k: string, v: boolean) {
+    key(k, T.BOOL);
+    w.bytes(Uint8Array.of(+v));
+  }
+  function array(k: string, t: T, n: number) {
+    key(k, T.ARRAY);
+    w.u32(t);
+    w.u64(n);
+  }
+  return {
+    w,
+    key,
+    str,
+    uint,
+    flag,
+    array,
+    finish: () => ({ count, bytes: w.finish(1) }),
+  };
+}
+
 function metadata(tok: Tokenizer, draft?: Draft, large = false) {
   const eagle = draft === 'draft-eagle3',
     dspark = draft === 'draft-dspark';
@@ -147,30 +186,7 @@ function metadata(tok: Tokenizer, draft?: Draft, large = false) {
       tokens[130073] === '<|im_end|>',
     'vocabulary'
   );
-  const w = new Writer();
-  let count = 0;
-  function key(k: string, type: T) {
-    count++;
-    w.str(k);
-    w.u32(type);
-  }
-  function str(k: string, v: string) {
-    key(k, T.STRING);
-    w.str(v);
-  }
-  function uint(k: string, v: number) {
-    key(k, T.UINT32);
-    w.u32(v);
-  }
-  function flag(k: string, v: boolean) {
-    key(k, T.BOOL);
-    w.bytes(Uint8Array.of(+v));
-  }
-  function array(k: string, t: T, n: number) {
-    key(k, T.ARRAY);
-    w.u32(t);
-    w.u64(n);
-  }
+  const { w, key, str, uint, flag, array, finish } = metadataWriter();
   const arch = dspark ? 'dflash' : eagle ? 'eagle3' : 'minicpm5_moe';
   str('general.architecture', arch);
   str(
@@ -237,7 +253,7 @@ function metadata(tok: Tokenizer, draft?: Draft, large = false) {
   array('tokenizer.ggml.merges', T.STRING, tok.model.merges.length);
   for (const pair of tok.model.merges) w.str(pair.join(' '));
   str('tokenizer.chat_template', tarkhChatTemplate);
-  return { count, bytes: w.finish(1) };
+  return finish();
 }
 
 // int8row stores unsigned bytes biased by 128 and one half scale per row.
@@ -514,13 +530,29 @@ export async function dsparkWeights(file: Blob) {
   return { weights, ids };
 }
 
-export async function prepareTarkhFiles(blobs: Blob[], draft?: Blob | string) {
+export function qwen4IndexerTopK(budget: unknown, override?: number) {
+  check(budget === 2048 || budget === 4096, 'Qwen4 indexer_budget');
+  const topK = override === undefined ? budget : override;
+  check(
+    topK === 2048 || topK === 4096,
+    'tarkh_indexer_top_k must be 2048 or 4096'
+  );
+  return topK;
+}
+
+export async function prepareTarkhFiles(
+  blobs: Blob[],
+  draft?: Blob | string,
+  indexerTopK?: number
+) {
   const files = [...blobs];
+  const tarkh: Blob[] = [];
   let pack: DraftPack | undefined;
   for (const file of draft instanceof Blob ? [...blobs, draft] : blobs) {
     const magic = new TextDecoder().decode(
       await file.slice(0, 8).arrayBuffer()
     );
+    if (magic === 'TARKH001' && file !== draft) tarkh.push(file);
     if (!magic.startsWith('QE3Q') && !magic.startsWith('DSPK')) {
       check(
         !(file instanceof File && /\.dspk$/i.test(file.name)),
@@ -542,33 +574,95 @@ export async function prepareTarkhFiles(blobs: Blob[], draft?: Blob | string) {
   const spec = pack?.spec;
   if (pack)
     check(files.length === 1, spec + ' requires one MiniCPM5 Tarkh-v2 model');
+  let table: [Blob, number, Manifest] | undefined;
+  let sidecar: Blob | undefined;
+  if (tarkh.length && files.length > 1 && !pack) {
+    for (const file of tarkh) {
+      const prefix = await file.slice(0, 16).arrayBuffer();
+      check(prefix.byteLength === 16, 'header length');
+      const start = 16 + Number(new DataView(prefix).getBigUint64(8, true));
+      if (start > 65536 || start > file.size || start % 64) continue;
+      const h: Manifest = JSON.parse(await file.slice(16, start).text());
+      if (h.model_type !== 'qwen4_ple_table') continue;
+      check(!table, 'multiple PLE files');
+      table = [file, start, h];
+      files.splice(files.indexOf(file), 1);
+    }
+    const extra = files.filter((f) => !tarkh.includes(f));
+    if (extra.length || draft) {
+      check(
+        extra.length <= 1 && !(draft && extra.length),
+        'expected one Qwen4 vision projector or DFlash-2 draft'
+      );
+      check(table, 'Qwen4 requires qwen4_ple.tarkh');
+      const file = draft ?? extra[0];
+      check(file instanceof Blob, 'expected a local Qwen4 DFlash-2 GGUF');
+      const { arch, tensors } = await readHeader(file);
+      const shape = (name: string) =>
+        tensors.find((t) => t.name === name)?.shape.join();
+      if (draft || arch === 'dflash') {
+        check(
+          arch === 'dflash' &&
+            shape('fc.weight') === '10240,2048' &&
+            shape('selector_hidden.weight') === '2048,256' &&
+            shape('selector_predecessor.weight') === '256,248320' &&
+            shape('selector_successor.weight') === '256,248320',
+          'expected a Qwen4-35B-A3B DFlash-2 GGUF'
+        );
+      } else {
+        check(
+          arch === 'clip' &&
+            shape('v.patch_embd.weight') === '16,16,3,1152' &&
+            shape('mm.2.weight') === '4608,2048',
+          'expected a Qwen4-35B-A3B vision projector GGUF'
+        );
+      }
+      if (!draft) {
+        sidecar = file;
+        files.splice(files.indexOf(file), 1);
+      }
+    }
+    check(files.length === 1, 'expected one Tarkh model');
+  }
+  const ple = table && (await qwen4Ple(...table));
   const converted =
-    files.length === 1 ? await prepareTarkh(files[0], pack) : null;
+    files.length === 1
+      ? await prepareTarkh(files[0], pack, ple, indexerTopK)
+      : null;
+  check(!ple || converted, 'PLE requires Qwen4 M');
   check(!pack || converted, spec + ' requires MiniCPM5 Tarkh-v2');
-  return { files: converted ?? files, spec };
+  const modelFiles: Blob[] = converted ?? files;
+  if (sidecar) modelFiles.push(sidecar);
+  return { files: modelFiles, spec, ple: ple?.blob };
 }
 
 // Both expert projections have 2048 x 512 weights. GGML needs a fixed
-// tensor size, so pad once after all 160 variable-sized matrices.
+// tensor size, so pad once after all variable-sized matrices.
 export function mixedExperts(
   experts: { code: Tensor['code']; data: Layout }[]
 ) {
-  check(experts.length === 160, 'expert count');
+  const qwen = experts.length === 256;
+  check(qwen || experts.length === 160, 'expert count');
   const index = new Uint32Array(experts.length);
   const parts: Piece[] = [];
   let offset = index.byteLength;
   let hot = 0;
   for (const [i, { code, data }] of experts.entries()) {
-    check(code === 'tvq2p5' || code === 'tvq4', 'v2-L expert format');
+    if (qwen)
+      check(code === 'tvq1p5_2d' || code === 'tvq2', 'Qwen4 M expert format');
+    else check(code === 'tvq2p5' || code === 'tvq4', 'v2-L expert format');
     check(data.size % 4 === 0, 'expert alignment');
-    // Bit zero of the relative byte offset selects TVQ4.
-    index[i] = offset + Number(code === 'tvq4');
-    if (code === 'tvq4') hot++;
+    const tag = qwen ? 2 + Number(code === 'tvq2') : Number(code === 'tvq4');
+    index[i] = offset + tag;
+    hot += tag & 1;
     offset += data.size;
     parts.push(...data.parts);
   }
-  check(hot === 56 || hot === 80, 'v2-L expert mix');
-  const [type, block] = hot === 56 ? [140, 100] : [141, 108];
+  check(
+    qwen ? hot === 128 : hot === 56 || hot === 80,
+    qwen ? 'Qwen4 M expert mix' : 'v2-L expert mix'
+  );
+  const [type, block] = qwen ? [142, 60] : hot === 56 ? [140, 100] : [141, 108];
   parts.unshift({
     source: new Blob([index]),
     offset: 0,
@@ -582,7 +676,9 @@ export function mixedExperts(
 
 export async function prepareTarkh(
   blob: Blob,
-  pack?: DraftPack
+  pack?: DraftPack,
+  ple?: QwenPle,
+  indexerTopK?: number
 ): Promise<File[] | null> {
   const prefix = await blob.slice(0, 16).arrayBuffer();
   const magic = new TextDecoder().decode(prefix.slice(0, 8));
@@ -594,8 +690,11 @@ export async function prepareTarkh(
     'header length'
   );
   const h: Manifest = JSON.parse(await blob.slice(16, start).text());
+  check(h.model_type !== 'qwen4_ple_table', 'PLE requires Qwen4 M');
   check(
-    h.format === 'tarkh' && h.version === 1 && h.model_type === 'minicpm5_moe',
+    h.format === 'tarkh' &&
+      h.version === 1 &&
+      (h.model_type === 'minicpm5_moe' || h.model_type === 'qwen4_moe'),
     'model'
   );
   function piece(p: Span, bytes: number): Piece {
@@ -622,30 +721,6 @@ export async function prepareTarkh(
     return JSON.parse(await span(p, p.nbytes).text());
   }
   const cfg = await json('config.json', 65536);
-  check(
-    cfg.model_type === 'minicpm5_moe' &&
-      cfg.num_hidden_layers === 28 &&
-      cfg.hidden_size === 2048 &&
-      cfg.num_attention_heads === 32 &&
-      cfg.num_key_value_heads === 2 &&
-      cfg.head_dim === 128 &&
-      cfg.rope_theta === 5000000 &&
-      cfg.rms_norm_eps === 1e-6 &&
-      cfg.max_position_embeddings === 524288 &&
-      cfg.vocab_size === 130560 &&
-      cfg.intermediate_size === 8192 &&
-      cfg.moe_intermediate_size === 512 &&
-      cfg.first_k_dense_replace === 1 &&
-      cfg.n_shared_experts === 1 &&
-      cfg.routed_scaling_factor === 3.66 &&
-      cfg.n_routed_experts === 160 &&
-      cfg.num_experts_per_tok === 16 &&
-      cfg.use_gated_attention,
-    'expected MiniCPM5-15B-A2.5B'
-  );
-  const dense = h.tensors['model.layers.0.self_attn.q_proj.weight']?.code;
-  check(dense === 'tvq3' || dense === 'tvq4', 'attention format');
-  const large = dense === 'tvq4';
   const weights: Weight[] = [];
   function tensor(name: string, kind: string, ...shape: number[]) {
     const t = h.tensors[name];
@@ -662,12 +737,18 @@ export async function prepareTarkh(
   const unitParts: Piece[] = [];
   const fromBlob = (source: Blob) =>
     layout([{ source, offset: 0, size: source.size }]);
+  // Tarkh groups two value heads per key. GGML cycles through all keys first.
+  function vHead(i: number) {
+    return (i % 16) * 2 + Math.floor(i / 16);
+  }
+  const outputPerms = new Set<Tensor>();
   function matrix(
     t: Tensor,
     first: number,
     rows: number,
     step = rows,
-    mixed = false
+    mixed = false,
+    vStart = -1
   ) {
     const [n, k] = t.shape;
     check(
@@ -699,6 +780,16 @@ export async function prepareTarkh(
       [scales, 2],
       [packed, (k / 256) * block],
     ] as const) {
+      if (vStart >= 0) {
+        if (vStart) parts.push({ ...src, size: vStart * stride });
+        for (let i = 0; i < 32; i++)
+          parts.push({
+            source: blob,
+            offset: src.offset + (vStart + 128 * vHead(i)) * stride,
+            size: 128 * stride,
+          });
+        continue;
+      }
       for (let i = first; i < n; i += step)
         parts.push({
           source: blob,
@@ -717,15 +808,23 @@ export async function prepareTarkh(
     src: string,
     n: number,
     k: number,
-    code: Tensor['code'] = dense
+    code: Tensor['code']
   ) {
     const t = tensor(src, 'tvq', n, k);
-    check(t.code === code, src);
+    check(t.code === code && formats[code]?.[0] > 0, src);
+    const vStart = src.endsWith('linear_attn.in_proj_qkv.weight')
+      ? 4096
+      : src.endsWith('linear_attn.in_proj_z.weight')
+        ? 0
+        : -1;
+    // Apply the inverse head order to the column permutation of the output projection.
+    if (src.endsWith('linear_attn.out_proj.weight'))
+      outputPerms.add(h.tensors[t.perm_in]);
     weights.push({
       name: dst + '.weight',
       shape: [k, n],
       type: formats[code][0],
-      data: matrix(t, 0, n),
+      data: matrix(t, 0, n, n, false, vStart),
     });
   }
   async function exact(name: string, src: string, ...shape: number[]) {
@@ -737,6 +836,26 @@ export async function prepareTarkh(
       const u = new Uint16Array(await data.arrayBuffer());
       data = new Blob([Uint32Array.from(u, (x) => x << 16)]);
     }
+    if (h.model_type === 'qwen4_moe') {
+      const x = new Float32Array(await data.arrayBuffer());
+      if (src.endsWith('A_log'))
+        for (let i = 0; i < x.length; i++) x[i] = -Math.exp(x[i]);
+      if (src.includes('norm') && !src.endsWith('linear_attn.norm.weight'))
+        for (let i = 0; i < x.length; i++) x[i] += 1;
+      if (src.includes('.linear_attn.') && !src.endsWith('norm.weight')) {
+        const y = x.slice();
+        // The convolution packs Q and K before V. Only the V channels move.
+        const start = src.endsWith('conv1d.weight') ? 4096 * 4 : 0;
+        const width = (x.length - start) / 32;
+        for (let i = 0; i < 32; i++) {
+          const from = start + vHead(i) * width;
+          x.set(y.subarray(from, from + width), start + i * width);
+        }
+      }
+      if (src.endsWith('linear_attn.conv1d.weight')) shape = [8192, 4];
+      if (src.endsWith('shared_expert_gate.weight')) shape = [2048];
+      data = new Blob([x]);
+    }
     weights.push({
       name,
       shape: shape.reverse(),
@@ -744,6 +863,235 @@ export async function prepareTarkh(
       data: fromBlob(data),
     });
   }
+  async function qwen4Weights(c: Record<string, unknown>) {
+    check(
+      c?.model_type === 'qwen4_moe_text' &&
+        c.hidden_size === 2048 &&
+        c.num_hidden_layers === 40 &&
+        c.num_experts === 256 &&
+        c.num_experts_per_tok === 8 &&
+        c.moe_intermediate_size === 512 &&
+        c.vocab_size === 248320 &&
+        c.hc_count === 4 &&
+        c.hc_lowrank === 256 &&
+        c.full_attention_interval === 4 &&
+        c.linear_num_key_heads === 16 &&
+        c.linear_num_value_heads === 32 &&
+        c.head_dim === 256 &&
+        c.num_attention_heads === 16 &&
+        c.num_key_value_heads === 2 &&
+        c.indexer_compress_ratio === 4 &&
+        c.ngram_size === 3 &&
+        c.heads_per_ngram === 8 &&
+        Array.isArray(c.ple_layer_ids) &&
+        c.ple_layer_ids.join() === '2',
+      'Qwen4 M configuration'
+    );
+    const base = 'model.language_model.';
+    const e = tensor(base + 'embed_tokens.weight', 'int8row', 248320, 2048);
+    const emb = await embedQ8(
+      span(e.u8, 248320 * 2048),
+      span(e.scale, 248320 * 2),
+      2048
+    );
+    weights.push({
+      name: 'token_embd.weight',
+      shape: [2048, 248320],
+      type: 8,
+      data: fromBlob(emb),
+    });
+    linear('output', 'lm_head.weight', 248320, 2048, 'tvq3');
+    const head = base + 'hyper_connection_mixer.';
+    await exact('output_hc_norm.weight', head + 'hc_norm.weight', 8192);
+    await exact(
+      'output_hc_down.weight',
+      head + 'input_mix_weight_down.weight',
+      256,
+      8192
+    );
+    await exact(
+      'output_hc_up.weight',
+      head + 'input_mix_weight_up.weight',
+      8192,
+      256
+    );
+    for (let i = 0; i < 40; i++) {
+      const src = base + 'layers.' + i + '.',
+        dst = 'blk.' + i + '.';
+      const mixed = i !== 0 && i !== 39;
+      const code = mixed ? 'tvq2p5' : 'tvq4';
+      for (const role of ['attn', 'mlp']) {
+        const hc = src + role + '_hyper_connection.',
+          out = dst + 'hc_' + (role === 'mlp' ? 'ffn' : 'attn') + '_';
+        await exact(out + 'norm.weight', hc + 'hc_norm.weight', 8192);
+        await exact(
+          out + 'inject.weight',
+          hc + 'block_inject_weight.weight',
+          4,
+          8192
+        );
+        linear(
+          out + 'down',
+          hc + 'input_mix_weight_down.weight',
+          256,
+          8192,
+          code
+        );
+        linear(out + 'up', hc + 'input_mix_weight_up.weight', 8192, 256, code);
+      }
+      if (i === 1) {
+        const p = src + 'ple.';
+        linear(dst + 'ple_key', p + 'key_proj.weight', 8192, 2048, 'tvq4');
+        linear(dst + 'ple_value', p + 'value_proj.weight', 2048, 2048, 'tvq4');
+        for (const name of ['norm_conv', 'norm_key', 'norm_query'])
+          await exact(
+            dst + 'ple_' + name + '.weight',
+            p + name + '.weight',
+            8192
+          );
+        await exact(dst + 'ple_conv1d.weight', p + 'conv1d.weight', 8192, 1, 4);
+      }
+      if (i % 4 === 3) {
+        const a = src + 'self_attn.';
+        for (const name of ['q', 'k', 'v'])
+          linear(
+            dst + 'attn_' + name,
+            a + name + '_proj.weight',
+            name === 'q' ? 8192 : 512,
+            2048,
+            code
+          );
+        linear(dst + 'attn_output', a + 'o_proj.weight', 2048, 4096, code);
+        linear(
+          dst + 'indexer.q_proj',
+          a + 'indexer.index_qk_proj.weight',
+          640,
+          2048,
+          code
+        );
+        for (const name of ['q', 'k']) {
+          await exact(
+            dst + 'attn_' + name + '_norm.weight',
+            a + name + '_norm.weight',
+            256
+          );
+          await exact(
+            dst + 'indexer.' + name + '_norm.weight',
+            a + 'indexer.' + name + '_layernorm.weight',
+            128
+          );
+        }
+      } else {
+        const a = src + 'linear_attn.';
+        linear(dst + 'attn_qkv', a + 'in_proj_qkv.weight', 8192, 2048, code);
+        linear(dst + 'attn_gate', a + 'in_proj_z.weight', 4096, 2048, code);
+        linear(dst + 'ssm_out', a + 'out_proj.weight', 2048, 4096, code);
+        await exact(dst + 'ssm_conv1d.weight', a + 'conv1d.weight', 8192, 1, 4);
+        await exact(dst + 'ssm_a', a + 'A_log', 32);
+        await exact(dst + 'ssm_dt.bias', a + 'dt_bias', 32);
+        await exact(dst + 'ssm_beta.weight', a + 'in_proj_b.weight', 32, 2048);
+        await exact(dst + 'ssm_alpha.weight', a + 'in_proj_a.weight', 32, 2048);
+        await exact(dst + 'ssm_norm.weight', a + 'norm.weight', 128);
+      }
+      await exact(
+        dst + 'ffn_gate_inp.weight',
+        src + 'mlp.gate.weight',
+        256,
+        2048
+      );
+      await exact(
+        dst + 'ffn_gate_inp_shexp.weight',
+        src + 'mlp.shared_expert_gate.weight',
+        1,
+        2048
+      );
+      for (const p of ['gate', 'up', 'down']) {
+        const down = p === 'down',
+          k = down ? 512 : 2048,
+          n = down ? 2048 : 512;
+        linear(
+          dst + 'ffn_' + p + '_shexp',
+          src + 'mlp.shared_expert.' + p + '_proj.weight',
+          n,
+          k,
+          'tvq4'
+        );
+        const name = dst + 'ffn_' + p + '_exps.weight',
+          shape = [k, n, 256];
+        const experts = Array.from({ length: 256 }, (_, j) => {
+          const t = tensor(
+            src + 'mlp.experts.' + j + (down ? '.down' : '.gate_up'),
+            'tvq',
+            down ? 2048 : 1024,
+            k
+          );
+          check(mixed || t.code === 'tvq2', name);
+          return {
+            code: t.code,
+            data: matrix(t, p === 'up' ? 512 : 0, n, t.shape[0], mixed),
+          };
+        });
+        if (mixed) weights.push({ name, shape, ...mixedExperts(experts) });
+        else
+          weights.push({
+            name,
+            shape,
+            type: formats.tvq2[0],
+            data: layout(experts.flatMap((x) => x.data.parts)),
+          });
+      }
+    }
+  }
+  if (h.model_type === 'qwen4_moe') {
+    check(
+      !pack && ple,
+      'Qwen4 M requires qwen4_ple.tarkh without a MiniCPM5 draft'
+    );
+    check(
+      h.recipe?.v21_recipe === 'M-NEON-128-L0hot-D4sh',
+      'expected Qwen4 v2-M'
+    );
+    const topK = qwen4IndexerTopK(cfg.text_config?.indexer_budget, indexerTopK);
+    await qwen4Weights(cfg.text_config);
+    await finishUnits(403);
+    const ranks = h.files['tiktoken.model'];
+    check(ranks?.nbytes > 0 && ranks.nbytes < 8 * 1024 ** 2, 'tiktoken.model');
+    const tok = await json('tokenizer_config.json', 65536);
+    return shards(
+      weights,
+      qwen4Metadata(
+        await span(ranks, ranks.nbytes).text(),
+        tok.added_tokens_decoder,
+        ple,
+        topK
+      )
+    );
+  }
+  check(!ple, 'unexpected PLE');
+  check(
+    cfg.model_type === 'minicpm5_moe' &&
+      cfg.num_hidden_layers === 28 &&
+      cfg.hidden_size === 2048 &&
+      cfg.num_attention_heads === 32 &&
+      cfg.num_key_value_heads === 2 &&
+      cfg.head_dim === 128 &&
+      cfg.rope_theta === 5000000 &&
+      cfg.rms_norm_eps === 1e-6 &&
+      cfg.max_position_embeddings === 524288 &&
+      cfg.vocab_size === 130560 &&
+      cfg.intermediate_size === 8192 &&
+      cfg.moe_intermediate_size === 512 &&
+      cfg.first_k_dense_replace === 1 &&
+      cfg.n_shared_experts === 1 &&
+      cfg.routed_scaling_factor === 3.66 &&
+      cfg.n_routed_experts === 160 &&
+      cfg.num_experts_per_tok === 16 &&
+      cfg.use_gated_attention,
+    'expected MiniCPM5-15B-A2.5B'
+  );
+  const dense = h.tensors['model.layers.0.self_attn.q_proj.weight']?.code;
+  check(dense === 'tvq3' || dense === 'tvq4', 'attention format');
+  const large = dense === 'tvq4';
   const e = tensor('model.embed_tokens.weight', 'int8row', 130560, 2048);
   const embedding = await embedQ8(
     span(e.u8, 130560 * 2048),
@@ -785,16 +1133,24 @@ export async function prepareTarkh(
         dst + 'attn_' + p,
         src + 'self_attn.' + p + '_proj.weight',
         256,
-        2048
+        2048,
+        dense
       );
-    linear(dst + 'attn_output', src + 'self_attn.o_proj.weight', 2048, 4096);
+    linear(
+      dst + 'attn_output',
+      src + 'self_attn.o_proj.weight',
+      2048,
+      4096,
+      dense
+    );
     for (const p of ['gate', 'up', 'down']) {
       const ff = i ? 512 : 8192;
       linear(
         dst + 'ffn_' + p + (i ? '_shexp' : ''),
         src + 'mlp.' + (i ? 'shared_experts.' : '') + p + '_proj.weight',
         p === 'down' ? 2048 : ff,
-        p === 'down' ? ff : 2048
+        p === 'down' ? ff : 2048,
+        dense
       );
     }
     if (!i) continue;
@@ -842,18 +1198,30 @@ export async function prepareTarkh(
       }
     }
   }
-  // Validate shared permutations once, before a kernel can use them as indices.
-  check(perms.size === 167, 'permutation count');
-  for (const [perm, part] of perms) {
-    const data = await span(perm.data, part.size).arrayBuffer();
-    const seen = new Uint8Array(part.size / 2);
-    for (const i of new Uint16Array(data)) {
-      check(i < seen.length && !seen[i], 'permutation index');
-      seen[i] = 1;
+  async function finishUnits(expected: number) {
+    // Validate shared permutations once, before a kernel can use them as indices.
+    check(perms.size === expected, 'permutation count');
+    for (const [perm, part] of perms) {
+      const data = await span(perm.data, part.size).arrayBuffer();
+      const seen = new Uint8Array(part.size / 2);
+      for (const i of new Uint16Array(data)) {
+        check(i < seen.length && !seen[i], 'permutation index');
+        seen[i] = 1;
+      }
+      if (outputPerms.has(perm)) {
+        const ids = new Uint16Array(data);
+        for (let j = 0; j < ids.length; j++) {
+          const head = ids[j] >> 7;
+          ids[j] = ((head % 2) * 16 + (head >> 1)) * 128 + (ids[j] % 128);
+        }
+        part.source = new Blob([ids]);
+        part.offset = 0;
+      }
     }
+    const unitBlob = new Blob([new Float32Array(units)]);
+    for (const p of unitParts) p.source = unitBlob;
   }
-  const unitBlob = new Blob([new Float32Array(units)]);
-  for (const p of unitParts) p.source = unitBlob;
+  await finishUnits(167);
   const tok = await json('tokenizer.json', 32 * 1024 ** 2);
   const files = shards(weights, metadata(tok, undefined, large));
   if (pack) {
@@ -868,4 +1236,260 @@ export async function prepareTarkh(
     files.push(...shards(draft, metadata(tok, pack.spec)));
   }
   return files;
+}
+
+type QwenPle = {
+  blob: Blob;
+  multipliers: number[];
+  offsets: number[];
+  sizes: number[];
+};
+
+async function qwen4Ple(
+  file: Blob,
+  start: number,
+  h: Manifest
+): Promise<QwenPle> {
+  const prefix = 'model.language_model.layers.1.ple.ple_embedding.';
+  check(
+    h.format === 'tarkh' && h.version === 1 && h.recipe && h.tensors,
+    'PLE header'
+  );
+  const rows = 1250028;
+  function read(s: Span, size: number) {
+    check(
+      s &&
+        s.nbytes === size &&
+        Number.isSafeInteger(s.offset) &&
+        s.offset >= 0 &&
+        start + s.offset + size <= file.size,
+      'PLE span'
+    );
+    return file.slice(start + s.offset, start + s.offset + size);
+  }
+  async function constants(name: string, n: number) {
+    const t = h.tensors[prefix + name];
+    check(
+      t?.dtype === 'I64' && t.kind === 'exact' && t.shape.join() === String(n),
+      name
+    );
+    const values = Array.from(
+      new BigInt64Array(await read(t.data, n * 8).arrayBuffer()),
+      Number
+    );
+    check(
+      values.every((v) => Number.isSafeInteger(v) && v >= 0),
+      name
+    );
+    return values;
+  }
+  const multipliers = await constants('layer_multipliers', 3);
+  const offsets = await constants('ngram_heads_offsets', 16);
+  const sizes = await constants('ngram_heads_vocab_sizes', 16);
+  check(
+    multipliers.every((x) => x > 0) &&
+      sizes.every((x, i) => x > 0 && offsets[i] + x <= rows * 128),
+    'PLE head ranges'
+  );
+  const parts: BlobPart[] = [];
+  for (let i = 0; i < 128; i++) {
+    const t = h.tensors[prefix + 'ngram_embedding.shard_' + i + '.weight'];
+    check(
+      t?.kind === 'tvq' &&
+        t.code === 'tvq2' &&
+        t.shape.join() === rows + ',128' &&
+        t.rot_in === 1 &&
+        t.rot_out === 1 &&
+        Number.isFinite(t.unit) &&
+        t.unit > 0,
+      'PLE shard ' + i
+    );
+    parts.push(
+      new Float32Array([t.unit]),
+      read(t.codebook, 32),
+      read(t.s_row, rows * 2),
+      read(t.packed, rows * 32)
+    );
+  }
+  return { blob: new Blob(parts), multipliers, offsets, sizes };
+}
+
+// Qwen4 uses compact thinking tags and the Qwen XML tool parser. MTMD wraps the image markers.
+export const qwen4Template = String.raw`{%- set effort = reasoning_effort or ('high' if enable_thinking else 'off') %}
+{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.' }}
+{%- if tools and tool_choice != 'none' %}
+  {{- '\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' }}
+  {%- for tool in tools %}
+    {%- if tool_choice is not mapping or tool.function.name == tool_choice.function.name %}
+      {{- (tool | tojson(ensure_ascii=False)) + '\n' }}
+    {%- endif %}
+  {%- endfor %}
+  {{- '</tools>\n\n' }}
+  {%- if tool_choice == 'required' or tool_choice is mapping %}
+    {{- 'You must call a function. ' }}
+  {%- endif %}
+  {{- 'If you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' }}
+{%- endif %}
+{{- '<|im_end|>\n' }}
+{%- for m in messages %}
+  {{- '<|im_start|>' + ('system' if m.role == 'developer' else m.role) + '\n' }}
+  {%- if m.role == 'assistant' %}
+    {{- '<think>' + (m.reasoning_content or '') + '</think>' }}
+  {%- endif %}
+  {%- if m.content is string %}
+    {{- m.content }}
+  {%- elif m.content %}
+    {%- for part in m.content %}{{- part.text }}{%- endfor %}
+  {%- endif %}
+  {%- if m.role == 'assistant' and m.tool_calls %}
+    {%- for call in m.tool_calls %}
+      {{- '<tool_call>\n<function=' + call.function.name + '>\n' }}
+      {%- for name, value in call.function.arguments.items() %}
+        {{- '<parameter=' + name + '>\n' }}
+        {{- value if value is string else value | tojson(ensure_ascii=False) }}
+        {{- '\n</parameter>\n' }}
+      {%- endfor %}
+      {{- '</function>\n</tool_call>' }}
+    {%- endfor %}
+  {%- endif %}
+  {%- if m.role == 'tool' %}{{- '\n' }}{%- endif %}
+  {{- '<|im_end|>\n' }}
+{%- endfor %}
+{%- if add_generation_prompt %}
+  {{- '<|im_start|>assistant\n<think>' }}
+  {%- if effort == 'off' %}{{- '</think>' }}{%- endif %}
+{%- endif %}`;
+
+function qwen4Metadata(
+  ranks: string,
+  added: Record<string, { content: string; special: boolean }>,
+  ple: QwenPle,
+  topK: 2048 | 4096
+) {
+  const { w, key, str, uint, flag, array, finish } = metadataWriter();
+  const pre = 'qwen4exp.';
+  str('general.architecture', 'qwen4exp');
+  str('general.name', 'Qwen4-35B-A3B-Tarkh-v2-M');
+  uint('general.file_type', formats.tvq2[0]);
+  str('general.type', 'model');
+  for (const [k, v] of Object.entries({
+    block_count: 40,
+    context_length: 1048576,
+    embedding_length: 2048,
+    embedding_length_per_layer_input: 128,
+    feed_forward_length: 512,
+    'attention.head_count': 16,
+    'attention.head_count_kv': 2,
+    'attention.key_length': 256,
+    'attention.value_length': 256,
+    'attention.indexer.head_count': 4,
+    'attention.indexer.key_length': 128,
+    'attention.indexer.top_k': topK,
+    'rope.dimension_count': 64,
+    expert_count: 256,
+    expert_used_count: 8,
+    expert_feed_forward_length: 512,
+    expert_shared_count: 1,
+    expert_shared_feed_forward_length: 512,
+    'ssm.conv_kernel': 4,
+    'ssm.inner_size': 4096,
+    'ssm.state_size': 128,
+    'ssm.time_step_rank': 32,
+    'ssm.group_count': 16,
+    'hyper_connection.count': 4,
+    'hyper_connection.low_rank': 256,
+    'ple.ngram_size': 3,
+    'ple.heads_per_ngram': 8,
+    'ple.conv_kernel': 4,
+    'ple.eos_token_id': 248044,
+    'ple.image_token_id': 248056,
+    vocab_size: 248320,
+  }))
+    uint(pre + k, v);
+  for (const [k, v] of Object.entries({
+    'attention.layer_norm_rms_epsilon': 1e-6,
+    'rope.freq_base': 10000000,
+  })) {
+    key(pre + k, T.FLOAT32);
+    w.bytes(new Uint8Array(new Float32Array([v]).buffer));
+  }
+  for (const [k, values] of Object.entries({
+    'rope.dimension_sections': [11, 11, 10, 0],
+    'ple.layers': [1],
+    'attention.compress_ratios': Array.from({ length: 40 }, (_, i) =>
+      i % 4 === 3 ? 4 : 0
+    ),
+  })) {
+    array(pre + k, T.UINT32, values.length);
+    for (const v of values) w.u32(v);
+  }
+  for (const [k, values] of Object.entries({
+    layer_multipliers: ple.multipliers,
+    head_offsets: ple.offsets,
+    head_vocab_sizes: ple.sizes,
+  })) {
+    array(pre + 'ple.' + k, T.UINT64, values.length);
+    for (const v of values) w.u64(v);
+  }
+  str('tokenizer.ggml.model', 'gpt2');
+  str('tokenizer.ggml.pre', 'qwen4');
+  uint('tokenizer.ggml.bos_token_id', 248044);
+  uint('tokenizer.ggml.eos_token_id', 248046);
+  uint('tokenizer.ggml.padding_token_id', 248044);
+  flag('tokenizer.ggml.add_bos_token', false);
+  flag('tokenizer.ggml.add_eos_token', false);
+  const tokens = Array.from({ length: 248320 }, (_, i) => '[PAD' + i + ']');
+  const types = new Int32Array(tokens.length).fill(5);
+  // tiktoken stores byte strings by rank. GGUF BPE uses GPT-2 byte characters.
+  let extra = 256;
+  const bytes = Array.from({ length: 256 }, (_, i) =>
+    String.fromCharCode(
+      i < 33 || (i >= 127 && i < 161) || i === 173 ? extra++ : i
+    )
+  );
+  const seen = new Set<string>();
+  const merges: string[] = [];
+  const lines = ranks.trimEnd().split(/\r?\n/);
+  check(lines.length === 248044, 'Qwen4 ranks');
+  for (let i = 0; i < lines.length; i++) {
+    const [raw, rank] = lines[i].split(' ');
+    check(Number(rank) === i && raw.length <= 1024, 'Qwen4 rank');
+    const token = Array.from(atob(raw), (c) => bytes[c.charCodeAt(0)]).join('');
+    check(token.length > 0 && !seen.has(token), 'Qwen4 token');
+    tokens[i] = token;
+    types[i] = 1;
+    for (let j = 1; j < token.length; j++) {
+      const left = token.slice(0, j),
+        right = token.slice(j);
+      if (seen.has(left) && seen.has(right)) merges.push(left + ' ' + right);
+    }
+    seen.add(token);
+  }
+  for (const [id, t] of Object.entries(added)) {
+    const i = Number(id);
+    check(
+      Number.isInteger(i) &&
+        i >= lines.length &&
+        i < tokens.length &&
+        typeof t.content === 'string',
+      'Qwen4 special token'
+    );
+    tokens[i] = t.content;
+    types[i] = t.special ? 3 : 4;
+  }
+  check(
+    tokens[248044] === '<|endoftext|>' &&
+      tokens[248045] === '<|im_start|>' &&
+      tokens[248046] === '<|im_end|>' &&
+      tokens[248056] === '<|image_pad|>',
+    'Qwen4 vocabulary'
+  );
+  array('tokenizer.ggml.tokens', T.STRING, tokens.length);
+  for (const token of tokens) w.str(token);
+  array('tokenizer.ggml.token_type', T.INT32, types.length);
+  w.bytes(new Uint8Array(types.buffer));
+  array('tokenizer.ggml.merges', T.STRING, merges.length);
+  for (const pair of merges) w.str(pair);
+  str('tokenizer.chat_template', qwen4Template);
+  return finish();
 }

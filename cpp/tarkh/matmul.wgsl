@@ -20,15 +20,16 @@ fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) g: ve
     let offset = v*(p.k+2u);
     var base = scratch[offset+p.k];
     var cb = codebook_bytes;
+    let tiny = codebook_bytes == 0u && (base & 3u) == 2u;
     if (codebook_bytes == 0u) {
         cb = expertCodebook(base);
         base = p.w + (base >> 2u);
     }
     let lut = (base+1u)*4u;
     let scales = (lut + cb + p.k*2u + p.k/8u)/4u;
-    let scalar = cb==16u;
+    let scalar = cb==16u && !tiny;
     let width = select(64u,32u,scalar);
-    let step = select(select(16u,20u,cb==64u),24u,cb==128u);
+    let step = select(select(select(16u,20u,cb==64u),24u,cb==128u),12u,tiny);
     let data = scales*4u + p.n*2u + strip*(p.k/width)*4u*step;
     var dots = vec4i(0);
     for(var j=lane; j<p.k/width*16u; j+=64u) {
@@ -39,9 +40,15 @@ fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) g: ve
         let x1 = bitcast<i32>(scratch[col+width/2u]);
         for(var row=0u; row<4u; row++) {
             let addr = data + (blk*4u + row)*step;
-            let b = byteAt(addr+r);
+            let b = byteAt(addr+select(r,r%8u,tiny));
             var i = b&15u;
             var l = b>>4u;
+            if (tiny) {
+                let hi = weights[addr/4u+2u] >> r;
+                let lo = b >> (2u*(r/8u));
+                i = (lo&3u) | ((hi&1u)<<2u);
+                l = ((lo>>4u)&3u) | (((hi>>16u)&1u)<<2u);
+            }
             if (cb==64u) {
                 let hi = weights[addr/4u+4u]>>r;
                 i |= (hi&1u)<<4u;

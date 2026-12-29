@@ -1,5 +1,6 @@
+import { LLAMA_CPP_WORKER_CODE } from '../workers-code/generated';
 import { Wllama } from '../wllama';
-import { makeFakeModel } from './fake-gguf';
+import { makeFakeModel, makeGgufHeader } from './fake-gguf';
 import { expect, test } from 'vitest';
 import {
   unpackQ4,
@@ -8,6 +9,7 @@ import {
   mixedExperts,
   eagleWeights,
   prepareTarkhFiles,
+  qwen4IndexerTopK,
   embedQ8,
   prepareTarkh,
   virtualShard,
@@ -96,7 +98,10 @@ test.each(['tvq3', 'tvq4', 'tvq2'])(
   }
 );
 
-function expert(code: 'tvq2p5' | 'tvq4' | 'tvq3', id: number) {
+function expert(
+  code: 'tvq1p5_2d' | 'tvq2' | 'tvq2p5' | 'tvq4' | 'tvq3',
+  id: number
+) {
   const size = code === 'tvq4' ? 12 : 8;
   const source = new Blob([new Uint8Array(size).fill(id)]);
   return { code, data: { size, parts: [{ source, offset: 0, size }] } };
@@ -136,6 +141,85 @@ test('rejects unknown expert codes and unsupported v2-L mixtures', () => {
   expect(() => mixedExperts(experts)).toThrow('expert mix');
   experts[33] = expert('tvq3', 33);
   expect(() => mixedExperts(experts)).toThrow('expert format');
+});
+
+test('indexes Qwen4 M experts with two format bits', async () => {
+  const experts = Array.from({ length: 256 }, (_, i) =>
+    expert(i % 2 ? 'tvq1p5_2d' : 'tvq2', i)
+  );
+  const result = mixedExperts(experts);
+  const shard = virtualShard('mixed', result.data.parts);
+  expect(result.type).toBe(142);
+  expect(shard.size).toBe(4096 * 256 * 60);
+  const entries = new Uint32Array(await shard.slice(0, 1024).arrayBuffer());
+  for (let i = 0; i < 256; i++)
+    expect(entries[i]).toBe(1024 + 8 * i + (i % 2 ? 2 : 3));
+  experts[15] = expert('tvq2', 15);
+  expect(() => mixedExperts(experts)).toThrow('expert mix');
+  experts[15] = expert('tvq4', 15);
+  expect(() => mixedExperts(experts)).toThrow('expert format');
+});
+
+test('uses the Qwen4 indexer budget unless overridden at load time', () => {
+  expect(qwen4IndexerTopK(2048)).toBe(2048);
+  expect(qwen4IndexerTopK(4096)).toBe(4096);
+  expect(qwen4IndexerTopK(2048, 4096)).toBe(4096);
+  expect(qwen4IndexerTopK(4096, 2048)).toBe(2048);
+  expect(() => qwen4IndexerTopK(1024, 4096)).toThrow('indexer_budget');
+  for (const k of [0, 2049, 8192, NaN])
+    expect(() => qwen4IndexerTopK(2048, k)).toThrow('tarkh_indexer_top_k');
+});
+
+test('requires a separate Qwen4 PLE and validates it in either file order', async () => {
+  const model = (model_type: string) =>
+    new Blob([
+      'TARKH001',
+      new BigUint64Array([496n]),
+      JSON.stringify({
+        format: 'tarkh',
+        version: 1,
+        model_type,
+        recipe: {},
+        tensors: {},
+        files: { 'config.json': { offset: 0, nbytes: 2 } },
+      }).padEnd(496),
+      '{}',
+    ]);
+  const main = model('qwen4_moe'),
+    ple = model('qwen4_ple_table');
+  await expect(prepareTarkhFiles([main])).rejects.toThrow('qwen4_ple.tarkh');
+  const projector = makeGgufHeader({
+    arch: 'clip',
+    tensors: ['v.patch_embd.weight'],
+  });
+  await expect(prepareTarkhFiles([projector, main])).rejects.toThrow(
+    'qwen4_ple.tarkh'
+  );
+  await expect(prepareTarkhFiles([main, projector, projector])).rejects.toThrow(
+    'one Qwen4 vision projector'
+  );
+  const draft = makeGgufHeader({ arch: 'dflash', tensors: ['fc.weight'] });
+  await expect(prepareTarkhFiles([main, ple], draft)).rejects.toThrow(
+    'DFlash-2 GGUF'
+  );
+  await expect(prepareTarkhFiles([draft, ple, main])).rejects.toThrow(
+    'DFlash-2 GGUF'
+  );
+  await expect(prepareTarkhFiles([main, ple, draft], draft)).rejects.toThrow(
+    'one Qwen4'
+  );
+  for (const files of [
+    [projector, main, ple],
+    [main, ple, projector],
+  ])
+    await expect(prepareTarkhFiles(files)).rejects.toThrow(
+      'vision projector GGUF'
+    );
+  for (const files of [
+    [main, ple],
+    [ple, main],
+  ])
+    await expect(prepareTarkhFiles(files)).rejects.toThrow('layer_multipliers');
 });
 
 test('ordinary GGUF still loads and generates after format detection', async () => {
@@ -286,4 +370,58 @@ test('checks DSPK0001 before unpacking weights', async () => {
   await expect(dsparkWeights(mock())).rejects.toThrow('token map');
   ids[10] = 9;
   await expect(dsparkWeights(mock())).rejects.toThrow('token map');
+});
+
+test('Qwen4 PLE reads packed rows in order and reuses duplicate offsets', async () => {
+  const heap = new Uint8Array(1024);
+  const worker = new Function(
+    'RUN_OPTIONS',
+    'postMessage',
+    'buffer',
+    'let onmessage;\n' +
+      LLAMA_CPP_WORKER_CODE +
+      '\nModule = { wasmMemory: { buffer } }; return { onmessage, read: _wllama_js_ple_read };'
+  );
+  for (const pleInRam of [false, true]) {
+    const { onmessage, read } = worker({ pleInRam }, () => {}, heap.buffer);
+    const start = pleInRam ? 127 * 256 : 2 ** 32;
+    const bytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+    let slices = 0;
+    const blob = {
+      slice(a: number, b: number) {
+        slices++;
+        if (a < start) return new Blob([new Uint8Array(b - a)]);
+        return new Blob([bytes.slice(a - start, b - start)]);
+      },
+    };
+    await onmessage({
+      data: {
+        verb: 'fs.add',
+        callbackId: 1,
+        args: ['qwen4.ple', start + 256, blob],
+      },
+    });
+    const offsets = [
+      start + 4,
+      start + 64,
+      start + 6,
+      start + 64,
+      start + 4,
+      start + 64,
+    ];
+    new Float64Array(heap.buffer, 0, 6).set(offsets);
+    const reads = slices;
+    for (let i = 0; i < 2; i++) {
+      heap.fill(0, 64);
+      expect(await read('qwen4.ple', 0, 3, 64)).toBe(1);
+      expect([...heap.slice(64, 454)]).toEqual(
+        [4, 6, 4].flatMap((n) => [n, n + 1, ...bytes.slice(64, 192)])
+      );
+    }
+    expect(slices - reads).toBe(pleInRam ? 0 : 4);
+    if (!pleInRam) {
+      new Float64Array(heap.buffer, 0, 2).set([start + 10, start + 254]);
+      expect(await read('qwen4.ple', 0, 1, 64)).toBe(0);
+    }
+  }
 });

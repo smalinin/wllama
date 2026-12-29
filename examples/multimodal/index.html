@@ -97,13 +97,24 @@
     ><br />
     <small>Downloads ~540MB from Hugging Face</small><br /><br />
 
-    Or pick local GGUF files (select both the LLM and mmproj file):<br />
+    Select the model and its mmproj GGUF together. For Qwen4 M, also select qwen4_ple.tarkh.<br />
     <input
       type="file"
       id="btn_pick_files"
-      accept=".gguf"
+      accept=".gguf,.tarkh"
       multiple
-    /><br /><br />
+    />
+    <select id="device" aria-label="Local model device">
+      <option value="999">WebGPU (automatic fallback)</option>
+      <option value="0">WASM CPU</option>
+    </select>
+    <label><input id="ple_ram" type="checkbox" checked /> Preload Qwen4 PLE in RAM (+5.1 GiB)</label>
+    <label for="indexer_top_k">Qwen4 indexer top-k</label>
+    <select id="indexer_top_k">
+      <option value="">From model</option>
+      <option value="2048">2048</option>
+      <option value="4096">4096</option>
+    </select><br /><br />
 
     <div id="progress_bar_wrap"><div id="progress_bar"></div></div>
     <span id="status_text"></span><br /><br />
@@ -264,7 +275,27 @@
           wllama.setCompat('default');
         }
         try {
-          await wllama.loadModel(Array.from(files));
+          const local = Array.from(files);
+          const tarkh = local.filter((f) => /\.tarkh$/i.test(f.name)).length;
+          const gpu = Number(document.getElementById('device').value);
+          const ple = document.getElementById('ple_ram');
+          const indexer = document.getElementById('indexer_top_k');
+          await wllama.loadModel(local, {
+            n_gpu_layers: gpu,
+            tarkh_ple_in_ram: ple.checked,
+            tarkh_indexer_top_k: Number(indexer.value) || undefined,
+            mmproj_offload: gpu !== 0,
+            ...(tarkh && {
+              n_ctx: 4096,
+              n_batch: tarkh === 2 && gpu ? 512 : 128,
+              n_ubatch: tarkh === 2 && gpu ? 512 : 64,
+            }),
+          });
+          ple.disabled = indexer.disabled = true;
+          // An animated spinner can stall Qwen4 WebGPU in Chrome. Keep the status text.
+          if (tarkh && gpu) {
+            elemSpinnerWrap.querySelector('.spinner').style.display = 'none';
+          }
           setStatus('Model loaded!');
           setRunDisabled(false);
         } catch (err) {

@@ -1,4 +1,4 @@
-import { prepareTarkhFiles, tarkhChatTemplate } from './tarkh';
+import { prepareTarkhFiles, tarkhChatTemplate, qwen4Template } from './tarkh';
 import { GGUF_SPLIT_CONFIG } from './gguf-split';
 import {
   ProxyToWorker,
@@ -386,7 +386,7 @@ export class Wllama {
   private eogTokens: Set<number> = new Set();
   private addBosToken: boolean = false;
   private addEosToken: boolean = false;
-  private mediaMarker?: string;
+  private mediaMarker: string | undefined;
   private chatTemplate?: string;
   private metadata?: ModelMetadata;
   private hasEncoder: boolean = false;
@@ -699,12 +699,34 @@ export class Wllama {
     // a copy: the caller can change it while the files are prepared
     const loraEntries = (params.lora_adapters ?? []).map((a) => ({ ...a }));
     const loraBlobs = loraEntries.flatMap((a) => (a.blob ? [a.blob] : []));
+    let qwenPle: Blob | undefined;
     let modelFiles: Awaited<ReturnType<typeof prepareBlobs>>;
     try {
-      const { files, spec } = await prepareTarkhFiles(
+      const { files, spec, ple } = await prepareTarkhFiles(
         blobs,
-        params.spec_draft_model
+        params.spec_draft_model,
+        params.tarkh_indexer_top_k
       );
+      qwenPle = ple;
+      if (ple) {
+        if (
+          params.tarkh_indexer_top_k !== undefined &&
+          params.kv_overrides?.['qwen4exp.attention.indexer.top_k'] !==
+            undefined
+        ) {
+          throw new Error('Set the Qwen4 indexer budget only once');
+        }
+        const quantizedV =
+          params.cache_type_v === 'q8_0' || params.cache_type_v === 'q4_0';
+        if (quantizedV && params.flash_attn === false)
+          throw new Error('Qwen4 quantized V cache requires Flash Attention');
+        params = {
+          ...params,
+          n_parallel: params.n_parallel ?? 1,
+          n_ctx_checkpoints: params.n_ctx_checkpoints ?? 0,
+          ...(quantizedV && { flash_attn: true }),
+        };
+      }
       if (spec) {
         if (params.spec_type != null && params.spec_type !== spec) {
           throw new Error('Tarkh draft requires ' + spec);
@@ -728,6 +750,11 @@ export class Wllama {
           : undefined,
         loraBlobs
       );
+      // Leave room for the default image token budget and the conversation.
+      if (qwenPle && modelFiles.mmproj) {
+        params.n_ctx ??= 4096;
+        params.mmproj_offload ??= params.n_gpu_layers !== 0;
+      }
       // A Dory2 slot and its checkpoints each store a large recurrent state.
       if (
         modelFiles.dory2 &&
@@ -738,6 +765,16 @@ export class Wllama {
           n_parallel: params.n_parallel ?? 1,
           n_ctx_checkpoints: params.n_ctx_checkpoints ?? 0,
         };
+      }
+      if (qwenPle && modelFiles.draft) {
+        if (
+          params.spec_type &&
+          !['draft-dflash', 'draft-dflash2'].includes(params.spec_type)
+        ) {
+          throw new Error('Qwen4 M requires draft-dflash2');
+        }
+        params.spec_type = 'draft-dflash2';
+        params.spec_draft_ngl ??= params.n_gpu_layers ?? -1;
       }
       if (modelFiles.draft?.spec_type === 'draft-dspark') {
         if (params.spec_draft_p_min) {
@@ -819,7 +856,12 @@ export class Wllama {
         workerResources,
         ownRpcWorkers
       );
-      await proxy.moduleInit(modelFiles.all, rpc);
+      await proxy.moduleInit(
+        modelFiles.all,
+        rpc,
+        qwenPle,
+        params.tarkh_ple_in_ram
+      );
 
       // run it
       this.logger().debug('Calling wllamaStart...');
@@ -981,7 +1023,8 @@ export class Wllama {
     this.chatTemplate = loadedCtxInfo.metadata['tokenizer.chat_template'];
     this.loadedContextInfo = loadedCtxInfo;
     this.eogTokens = new Set(loadedCtxInfo.list_tokens_eog);
-    this.mediaMarker = loadedCtxInfo.media_marker;
+    this.mediaMarker =
+      qwenPle && !modelFiles.mmproj ? undefined : loadedCtxInfo.media_marker;
     this.chatDefaults = {};
     if (modelFiles.dory2) {
       this.chatDefaults = {
@@ -993,6 +1036,11 @@ export class Wllama {
           enable_thinking: params.reasoning ?? true,
           ...params.default_template_kwargs,
         },
+      };
+    } else if (qwenPle) {
+      this.chatDefaults.chat_template_kwargs = {
+        enable_thinking: params.reasoning ?? false,
+        ...params.default_template_kwargs,
       };
     } else if (params.default_template_kwargs) {
       this.chatDefaults.chat_template_kwargs = params.default_template_kwargs;
@@ -1255,7 +1303,9 @@ export class Wllama {
   > {
     // llama.cpp uses tool_choice for the grammar but does not pass it to Jinja.
     const tarkhChoice =
-      this.chatTemplate === tarkhChatTemplate && options.tool_choice;
+      (this.chatTemplate === tarkhChatTemplate ||
+        this.chatTemplate === qwen4Template) &&
+      options.tool_choice;
     if (tarkhChoice || this.chatDefaults.chat_template_kwargs) {
       options = {
         ...this.chatDefaults,
@@ -1710,7 +1760,12 @@ export class Wllama {
         return c;
       }
       if (!this.mediaMarker) {
-        throw new WllamaError('Media marker is undefined', 'inference_error');
+        throw new WllamaError(
+          this.chatTemplate === qwen4Template
+            ? 'Load the Qwen4 vision projector (mmproj GGUF) with the model and PLE file to use images'
+            : 'Media marker is undefined',
+          'inference_error'
+        );
       }
       files.push(c.data);
       return { type: 'text', text: this.mediaMarker };

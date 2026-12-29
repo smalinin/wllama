@@ -287,6 +287,65 @@ const readFileBytes = async (name, offset, req_size) => {
   return new Uint8Array(data);
 };
 
+// The scale offset uniquely identifies a PLE row in this file. Keep at most 4 MiB of packed data.
+const _wllama_js_ple_read = async (path, offsets, count, dst) => {
+  const file = fsFiles[_stripModelsPrefix(path)];
+  const positions = new Float64Array(getHeapU8().buffer, offsets, 2 * count);
+  if (file.shards) {
+    const heap = getHeapU8();
+    const stride = file.shards[0].length;
+    for (let i = 0; i < count; i++) {
+      const scale = positions[i * 2];
+      const strip = positions[i * 2 + 1] % stride;
+      const shard = file.shards[Math.floor(scale / stride)];
+      heap.set(shard.subarray(scale % stride, (scale % stride) + 2), dst);
+      heap.set(shard.subarray(strip, strip + 128), dst + 2);
+      dst += 130;
+    }
+    return 1;
+  }
+  const cache = (file.pleRows ??= new Map());
+  const readRow = async (scale, strip) => {
+    const [s, b] = await Promise.all([
+      file.blob.slice(scale, scale + 2).arrayBuffer(),
+      file.blob.slice(strip, strip + 128).arrayBuffer(),
+    ]);
+    if (s.byteLength !== 2 || b.byteLength !== 128) {
+      throw new Error('Truncated Qwen4 PLE row');
+    }
+    const row = new Uint8Array(130);
+    row.set(new Uint8Array(s));
+    row.set(new Uint8Array(b), 2);
+    return row;
+  };
+  try {
+    // Limit outstanding file reads even for large prompts. Share in-flight reads of repeated n-grams.
+    for (let first = 0; first < count; first += 16) {
+      const pending = [];
+      for (let i = first; i < Math.min(first + 16, count); i++) {
+        const scale = positions[i * 2];
+        let row = cache.get(scale);
+        if (!row) {
+          if (cache.size >= 32768) cache.clear();
+          row = readRow(scale, positions[i * 2 + 1]);
+          cache.set(scale, row);
+        }
+        pending.push(row);
+      }
+      const rows = await Promise.all(pending);
+      const heap = getHeapU8();
+      for (const row of rows) {
+        heap.set(row, dst);
+        dst += row.length;
+      }
+    }
+    return 1;
+  } catch {
+    cache.clear();
+    return 0;
+  }
+};
+
 // Called from EM_JS stub in cpp/wllama-patch.cpp. Without async read (no JSPI, not compat), the wasm cannot wait for the main thread,
 // so the worker reads the Blob itself. Returns the number of bytes read, or -1 on error
 const _wllama_js_file_read_sync = (path, offset, req_size, out_ptr) => {
@@ -515,7 +574,23 @@ onmessage = async (e) => {
 
   if (verb === 'fs.add') {
     const [argFilename, argSize, argBlob, argOpfsPath] = args;
-    fsFiles[argFilename] = { size: argSize, blob: argBlob };
+    const file = (fsFiles[argFilename] = { size: argSize, blob: argBlob });
+    if (argFilename === 'qwen4.ple' && RUN_OPTIONS.pleInRam) {
+      // qwen4Ple builds a blob of 128 equal shards. Each fits in a single ArrayBuffer.
+      const stride = argSize / 128;
+      file.shards = [];
+      try {
+        for (let pos = 0; pos < argSize; pos += stride) {
+          const buf = await argBlob.slice(pos, pos + stride).arrayBuffer();
+          if (buf.byteLength !== stride) throw new Error('Truncated Qwen4 PLE');
+          file.shards.push(new Uint8Array(buf));
+        }
+      } catch (e) {
+        delete file.shards;
+        msg({ callbackId, err: 'Cannot preload Qwen4 PLE: ' + e.message });
+        return;
+      }
+    }
     if (argOpfsPath) {
       opfsFiles[argFilename] = {
         path: argOpfsPath,

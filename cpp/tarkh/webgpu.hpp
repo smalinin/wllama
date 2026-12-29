@@ -9,7 +9,7 @@ static bool packed_supports(const ggml_tensor * dst) {
         const bool expert = w->type >= NEU_TB_MIN;
         if (expert != (dst->op == GGML_OP_MUL_MAT_ID) || (expert && w->ne[2] != 128) || w->ne[0] > 3072) return false;
     }
-    return (!tvq_mixed(w->type) || (dst->op == GGML_OP_MUL_MAT_ID && w->ne[2] == 160)) &&
+    return (!tvq_mixed(w->type) || (dst->op == GGML_OP_MUL_MAT_ID && w->ne[2] == (w->type == WLLAMA_TVQ_MIX128 ? 256 : 160))) &&
            x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && x->nb[0] == 4 &&
            dst->nb[0] == 4 && dst->ne[3] == 1 && w->ne[0] <= 8192 && (w->type == NEU_OUTPUT || w->ne[1] % 4 == 0) &&
            (dst->op != GGML_OP_MUL_MAT_ID || dst->src[2]->nb[0] == 4);
@@ -22,20 +22,36 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
     auto & gpu = *ctx->global_ctx;
     const bool neu = is_neutrino(w->type);
     if (neu && ctx->batch_compute_passes) ctx->neu_active = true;
+    if (w->type == WLLAMA_TVQ_MIX128 && ctx->batch_compute_passes) ctx->qwen_tvq = true;
     const bool mixed = tvq_mixed(w->type);
     const uint32_t cb = neu ? uint32_t(w->type) : mixed ? 0 : tvq_codebook_bytes(w->type);
     const uint32_t count = dst->ne[1] * dst->ne[2];
     const bool grouped = neu && ids && count >= 256 && (w->ne[0] == 1152 || w->ne[0] == 2304);
     const bool dense = neu && cb >= NEU_NF4 && cb <= NEU_NF5 && count >= 32 && gpu.capabilities.supports_dot_product;
-    auto & rotate = neu ? gpu.neu_rotate : gpu.tvq_rotate;
-    auto & matmul = neu ? (dense ? gpu.neu_dense : grouped ? gpu.neu_grouped : gpu.neu_matmul)
+    const bool routed = w->type == WLLAMA_TVQ_MIX128 && dst->ne[2] >= 4;
+    const bool tile = w->type == WLLAMA_TVQ25 && !ids && count >= 4;
+    const bool prefill = (routed || tile) && gpu.capabilities.supports_dot_product;
+    auto & rotate = prefill ? gpu.tvq_pack : neu ? gpu.neu_rotate : gpu.tvq_rotate;
+    auto & matmul = prefill ? (routed ? gpu.tvq_routed : gpu.tvq_dense)
+                           : neu ? (dense ? gpu.neu_dense : grouped ? gpu.neu_grouped : gpu.neu_matmul)
                         : (mixed ? gpu.tvq_mixed_matmul : gpu.tvq_matmul[w->type - WLLAMA_TVQ2]);
     if (!rotate.pipeline) {
+        std::vector<wgpu::ConstantEntry> constants;
+        if (prefill) {
+            constants.resize(1);
+            constants[0].key = "packed_inputs";
+            constants[0].value = 1;
+        }
         rotate = ggml_webgpu_create_pipeline(gpu.device, neu ? neu_rotate_src : tvq_rotate_src,
-                                             neu ? "neu_rotate" : "tvq_rotate");
+                                             neu ? "neu_rotate" : "tvq_rotate", constants);
     }
     if (!matmul.pipeline) {
-        if (dense) {
+        if (prefill) {
+            std::vector<wgpu::ConstantEntry> constants(1);
+            constants[0].key = "routed";
+            constants[0].value = routed;
+            matmul = ggml_webgpu_create_pipeline(gpu.device, tvq_prefill_src, "tvq_prefill", constants);
+        } else if (dense) {
             matmul = ggml_webgpu_create_pipeline(gpu.device, neu_dense_src, "neu_dense");
         } else if (grouped) {
             matmul = ggml_webgpu_create_pipeline(gpu.device, neu_grouped_src, "neu_grouped");
@@ -50,7 +66,8 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
         }
     }
     const uint32_t k = w->ne[0], n = w->ne[1];
-    const size_t bytes = size_t(count) * (neu ? 3 * k + 64 : k + 2) * 4;
+    const size_t extra = prefill ? size_t(count) * (k / 4) + (routed ? size_t(count) * 256 : 1024) : 0;
+    const size_t bytes = (size_t(count) * (neu ? 3 * k + 64 : k + 2) + extra) * 4;
     if (!gpu.packed_scratch || gpu.packed_scratch.GetSize() < bytes) {
         ggml_webgpu_create_buffer(gpu.device, gpu.packed_scratch, bytes, wgpu::BufferUsage::Storage, "packed_input");
     }
@@ -76,7 +93,7 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
     uint32_t ax, ay, bx, by;
     // One extra rotate workgroup packs each chunk. Each of the 128 experts can pad its last tile by seven slots.
     const uint32_t chunks = grouped ? CEIL_DIV(count, 1024u) : 0;
-    const uint32_t tiles = grouped ? CEIL_DIV(count + chunks * 7u * 128u, 8u) : dense ? CEIL_DIV(count, 4u) : count;
+    const uint32_t tiles = grouped ? CEIL_DIV(count + chunks * 7u * 128u, 8u) : (dense || (tile && prefill)) ? CEIL_DIV(count, 4u) : count;
     const bool correction = neu && cb == NEU_NF4_CORR && count == 1;
     compute_2d_workgroups(count + chunks + correction, limit, ax, ay);
     compute_2d_workgroups(tiles * (neu ? (n + 31) / 32 : n / 4), limit, bx, by);
@@ -98,4 +115,34 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
         GGML_LOG_INFO("ggml_webgpu: %s dispatches = %u\n", neu ? "Neutrino" : "TVQ", dispatches);
     }
     return result;
+}
+
+static bool qwen_indexer_supports(const ggml_tensor * dst) {
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    // ggml_lightning_indexer fixes Q and weights to F32 and the mask to F16.
+    return q->ne[0] == 128 && q->ne[1] == 4 && q->ne[3] == 1 && k->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(q) && ggml_is_contiguous(k) && ggml_is_contiguous(dst->src[2]) &&
+           ggml_is_contiguous(dst->src[3]) && ggml_is_contiguous(dst);
+}
+
+static webgpu_encoded_op qwen_indexer(webgpu_context & ctx, ggml_tensor * dst) {
+    auto & gpu = *ctx->global_ctx;
+    auto & pipeline = gpu.qwen_indexer;
+    if (!pipeline.pipeline) {
+        pipeline = ggml_webgpu_create_pipeline(gpu.device, qwen_indexer_src, "qwen_indexer");
+    }
+    const uint32_t count = ggml_nelements(dst);
+    uint32_t x, y;
+    compute_2d_workgroups(CEIL_DIV(count, 4u), gpu.capabilities.limits.maxComputeWorkgroupsPerDimension, x, y);
+    std::vector<uint32_t> params;
+    std::vector<wgpu::BindGroupEntry> bindings;
+    for (uint32_t i = 0; i < 5; ++i) {
+        auto * t = i == 4 ? dst : dst->src[i];
+        params.push_back(ggml_webgpu_tensor_misalignment(ctx, t) / ggml_type_size(t->type));
+        bindings.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, i, t));
+    }
+    params.push_back(dst->ne[0]);
+    params.push_back(count);
+    return ggml_backend_webgpu_build(ctx, pipeline, std::move(params), std::move(bindings), x, y);
 }

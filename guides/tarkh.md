@@ -1,4 +1,133 @@
-# MiniCPM5 Tarkh-v2 and v2-L in Chrome and Firefox
+# Tarkh in the browser
+
+## Qwen4-35B-A3B Tarkh v2-M
+
+In the [basic demo](../examples/basic/), select the device and KV cache format first.
+Select both local files together, in either order.
+
+- `Qwen4-35B-A3B-Tarkh-v2-M.tarkh` contains the text model and tokenizer.
+- `qwen4_ple.tarkh` contains the required n-gram embedding table.
+
+Use the default build with JSPI. For WASM CPU, serve the page with cross-origin isolation
+and enable multiple threads. The loader distributes weights across RPC workers.
+For WebGPU, allow room for about 8.5 GiB of model buffers plus the caches, scratch space and browser.
+
+```js
+const files = Array.from(document.querySelector('input[type=file]').files);
+await wllama.loadModel(files, {
+  n_gpu_layers: 999, // use 0 for WASM CPU
+  n_threads: 6, n_ctx: 4096, n_batch: 512, n_ubatch: 512,
+  cache_type_k: 'q8_0', cache_type_v: 'q8_0',
+});
+```
+
+For faster WebGPU prefill, set both batch sizes to 512. The larger microbatch uses more temporary GPU memory, especially for long prompts. To reduce memory use, try `n_batch: 128, n_ubatch: 64`. Changing microbatch size can change the generated text even at temperature zero.
+
+Choose `f16`, `q8_0` or `q4_0` for both caches. Quantized V requires Flash Attention.
+K also sets the indexer key format. The 30 recurrent layers keep FP32 state.
+One sequence with 4096 cells uses the following cache storage, excluding recurrent state.
+
+| Format | K and V in 10 attention layers | Indexer keys |
+| --- | ---: | ---: |
+| F16 | 80 MiB | 20 MiB |
+| Q8_0 | 42.5 MiB | 10.625 MiB |
+| Q4_0 | 22.5 MiB | 5.625 MiB |
+
+The Qwen4 loader defaults to one sequence and zero context checkpoints.
+By default, the worker preloads all 128 PLE shards for faster prefill (`tarkh_ple_in_ram: true`). This uses about 5.1 GiB of extra system RAM.
+To reduce memory use, set `tarkh_ple_in_ram: false` in `loadModel` or uncheck **Preload Qwen4 PLE in RAM** before selecting the files in Basic, Tools or Multimodal.
+In this mode, the worker reads rows in parallel and caches up to 32768 packed rows (about 4 MiB plus JS overhead).
+In both modes, the table stays outside the WASM heap and GPU weight buffers.
+MFlashKV is disabled for Qwen4 M.
+
+### Qwen4 attention indexer
+
+Choose **Qwen4 indexer top-k** in Basic, Tools or Multimodal before selecting the model.
+The default reads `indexer_budget` from the checkpoint (2048 for v2-M). Set `tarkh_indexer_top_k` to 2048 or 4096 to override it for one load on WebGPU or WASM.
+This sets `qwen4exp.attention.indexer.top_k` in the in-memory GGUF. Leave the same key out of `kv_overrides`.
+
+```js
+await wllama.loadModel([model, ple], {
+  n_ctx: 8192, n_batch: 512, n_ubatch: 512,
+  tarkh_indexer_top_k: 4096,
+});
+```
+
+The indexer selects blocks of four tokens. A budget of 4096 allows 1024 blocks plus the incomplete tail.
+For causal attention up to 2048 tokens both settings cover all visible keys.
+The budget does not set the context length or the sampler's `top_k`. A larger budget can increase compute cost and does not guarantee better answers.
+To compare both settings on the same prompt of over 4096 tokens, run this test with each budget.
+
+```sh
+TARKH_INDEXER_TOP_K=4096 TARKH_LONG=1 node scripts/test-tarkh.mjs /path/to/Qwen4-35B-A3B-Tarkh-v2-M.tarkh gpu /path/to/qwen4_ple.tarkh q8_0
+```
+
+### Optional Qwen4 DFlash-2 draft
+
+In Basic or Tools, add `dflash-Qwen4-35B-A3B-Q8_0.gguf` to the two Tarkh files in the same selection.
+The loader checks the DFlash-2 projection and selector dimensions. The draft shares the target embedding and output projection.
+Use one extra GGUF file per load, either the text draft or the vision projector. Native DF2P packs are unsupported.
+
+```js
+await wllama.loadModel([model, ple, draft], {
+  n_gpu_layers: 999, n_ctx: 4096, n_batch: 512, n_ubatch: 512,
+  cache_type_k: 'q8_0', cache_type_v: 'q8_0',
+  spec_draft_n_max: 3,
+});
+```
+
+You can also pass the draft File as `spec_draft_model` with `[model, ple]`.
+The draft runs only when supplied. To compare speeds, leave out the draft and repeat the same requests.
+Use `timings.draft_n_accepted / timings.draft_n` when `draft_n` is positive to check acceptance.
+
+```sh
+TARKH_DFLASH=/path/to/dflash-Qwen4-35B-A3B-Q8_0.gguf TARKH_K=3 TARKH_LONG=1 node scripts/test-tarkh.mjs /path/to/Qwen4-35B-A3B-Tarkh-v2-M.tarkh gpu /path/to/qwen4_ple.tarkh q8_0
+```
+
+### Qwen4 tools and images
+
+In the [tools demo](../examples/tools/), select the same two files. See [Tool calls](#tool-calls)
+for the request, processing `message.tool_calls` and returning a result with its `tool_call_id`.
+Qwen4 supports `auto`, `none`, `required` and a named function. Thinking is off by default.
+To enable it for a request, set `chat_template_kwargs: { enable_thinking: true }`.
+
+In Chrome on WebGPU, a continuously animated loading indicator slowed inference
+substantially in the tools demo. Both Qwen4 demos use a text status during generation.
+
+In the [multimodal demo](../examples/multimodal/), select the two Tarkh files and a
+Qwen4-35B-A3B vision projector GGUF together, in any order. We tested `mmproj-BF16.gguf`.
+The projector adds about 861 MiB of weights and defaults to the same device as the model.
+The default context with a projector is 4096 tokens. Images share that budget with text.
+
+Pass all three files to `loadModel` as above. For an image selected as a browser File,
+send the encoded bytes in the message. You can also supply `tools` in the same request.
+
+```js
+const answer = await wllama.createChatCompletion({
+  messages: [{
+    role: 'user',
+    content: [
+      { type: 'image', data: await image.arrayBuffer() },
+      { type: 'text', text: 'What shape and color do you see?' },
+    ],
+  }],
+  max_tokens: 96,
+});
+console.log(answer.choices[0].message);
+```
+
+Run the optional local Chrome test after building the package.
+Set `TARKH_LONG=1` to also check recall across the 2048-token attention threshold.
+For short contexts Qwen4 uses a causal mask and still updates the pooled keys.
+When the KV cache span exceeds 2048 cells the indexer selects the relevant blocks.
+
+```sh
+node scripts/test-tarkh.mjs /path/to/Qwen4-35B-A3B-Tarkh-v2-M.tarkh both /path/to/qwen4_ple.tarkh q8_0
+# Include the image-based tool call
+node scripts/test-tarkh.mjs /path/to/Qwen4-35B-A3B-Tarkh-v2-M.tarkh gpu /path/to/qwen4_ple.tarkh q8_0 /path/to/mmproj-BF16.gguf
+```
+
+## MiniCPM5 Tarkh-v2 and v2-L in Chrome and Firefox
 
 Choose one local model for WebGPU or WASM CPU.
 
@@ -56,9 +185,9 @@ This path needs sufficient origin storage for the original checkpoint.
 
 ## Tool calls
 
-Open the [tools demo](http://localhost:8080/examples/tools/), choose a device and pick either .tarkh file. Try the weather prompt. The demo uses simulated weather data.
+Open the [tools demo](http://localhost:8080/examples/tools/), choose a device and pick one MiniCPM5 file or both Qwen4 Tarkh files. Try the weather prompt. The demo uses simulated weather data.
 
-Pass OpenAI function definitions to `createChatCompletion`. The MiniCPM5 template and llama.cpp handle the XML format internally.
+Pass OpenAI function definitions to `createChatCompletion`. The model template and llama.cpp handle the XML format internally.
 The application validates and runs each function, then sends its result back with the matching call ID.
 Use a context large enough for the definitions, history, results and answer. Try `n_ctx: 2048` for the demo.
 
@@ -197,7 +326,7 @@ The loader separates Q and gate per head, splits gate_up, and groups 160 experts
 Embedding bytes are rebased to signed Q8_0 and the original scale is repeated across blocks.
 The file contains no chat template, so the loader supplies a plain-text MiniCPM5 template.
 
-Private type ids 136 through 141 are local to this build. Never persist these views as standard GGUF.
+Private type ids 136 through 142 are local to this build. Never persist these views as standard GGUF.
 Each matrix stores an FP32 unit, signed codebook, U16 permutation, sign bits, FP16 row scales,
 and packed strips of four rows. Uniform tensors reserve four extra bytes per 256 weights
 for matrix headers and padding. Their experts have a fixed stride.
@@ -208,11 +337,17 @@ Only the end of the tensor has padding. Type 140 reserves 100 bytes per 256 weig
 with 56 TVQ4 experts. Type 141 reserves 108 bytes for layers with 80 TVQ4 experts.
 Both backends use the original expert IDs and evaluate only the selected experts.
 
+For Qwen4 M, type 142 reserves 60 bytes per 256 weights. Each mixed projection uses 256 offsets.
+The two low bits hold tag 2 for TVQ1.5 or tag 3 for TVQ2. The first and last layers use uniform TVQ2 experts.
+
 The SIMD and WGSL kernels rotate the input in blocks of 256 and quantize activations to INT8.
-Model weights stay in TVQ2, TVQ2.5, TVQ3 or TVQ4 throughout inference.
+Packed model weights stay in TVQ1.5, TVQ2, TVQ2.5, TVQ3 or TVQ4 throughout inference.
 WebGPU uses four radix-4 Hadamard stages per block. Each of the 64 lanes processes four values.
 WebGPU caches one matrix multiplication pipeline per uniform format with a fixed codebook size.
 The mixed pipeline reads the format of the selected expert from the index.
+For batches of at least four tokens on devices with packed INT8 dot products, Qwen4 M packs the rotated input and looks up four weights at a time.
+Dense TVQ2.5 projections reuse the decoded weights across four inputs. Each mixed TVQ1.5 or TVQ2 projection uses the codebook of the selected expert.
+Single-token decoding and devices without this feature use the standard TVQ kernels.
 
-cpp/tarkh/patch.cmake adapts five source files in the build directory.
+cpp/tarkh/patch.cmake adapts source files in the build directory.
 Recheck the private ids, the insertion points and the two backend tests when updating llama.cpp.

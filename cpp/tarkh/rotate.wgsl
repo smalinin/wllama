@@ -3,6 +3,7 @@
 @group(0) @binding(3) var<storage, read_write> scratch: array<u32>;
 @group(0) @binding(4) var<uniform> p: Params;
 
+override packed_inputs: bool = false;
 var<workgroup> tile: array<f32,256>;
 var<workgroup> aux: array<f32,256>;
 
@@ -86,10 +87,33 @@ fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) g: ve
         workgroupBarrier();
     }
     let inv = 127.0 / tile[0];
-    // Each lane reads only its own scratch values.
-    for(var j=lane; j<p.k; j+=64u) {
-        let i = offset+j;
-        scratch[i] = bitcast<u32>(i32(round(bitcast<f32>(scratch[i])*inv)));
+    if (packed_inputs) {
+        // Pair each low index with its high index 32 columns later.
+        storageBarrier();
+        let data = p.count*(p.k+2u);
+        for (var j=lane; j<p.k/4u; j+=64u) {
+            let i = offset + (j/16u)*64u + 2u*(j%16u);
+            let f = bitcast<vec4f>(vec4u(scratch[i],scratch[i+1u],scratch[i+32u],scratch[i+33u]));
+            let q = vec4u(vec4i(round(f*inv))) & vec4u(255u);
+            scratch[data+v*(p.k/4u)+j] = q.x | (q.y<<8u) | (q.z<<16u) | (q.w<<24u);
+        }
+        // One table per routed vector, or one shared table for a dense projection.
+        if (p.cb==0u || v==0u) {
+            let table = data + p.count*(p.k/4u) + v*256u;
+            let lut = (base+1u)*4u;
+            let size = cb/2u;
+            for (var j=lane; j<size*size; j+=64u) {
+                let lo = lut+j%size;
+                let hi = lut+j/size;
+                scratch[table+j] = byteAt(lo) | (byteAt(lo+size)<<8u) |
+                                    (byteAt(hi)<<16u) | (byteAt(hi+size)<<24u);
+            }
+        }
+    } else {
+        for(var j=lane; j<p.k; j+=64u) {
+            let i = offset+j;
+            scratch[i] = bitcast<u32>(i32(round(bitcast<f32>(scratch[i])*inv)));
+        }
     }
     if (lane==0u) {
         scratch[offset+p.k] = select(base,entry,p.cb == 0u);

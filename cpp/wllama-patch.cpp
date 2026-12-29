@@ -153,6 +153,11 @@ EM_JS(double, js_file_read_sync_impl, (const char *path_ptr, double offset, doub
   return _wllama_js_file_read_sync(UTF8ToString(Number(path_ptr)), offset, req_size, out_ptr);
 });
 
+// Read the scales and packed strips of a Qwen4 microbatch in parallel.
+EM_ASYNC_JS(int, js_ple_read_impl, (const char *path_ptr, double offsets, int count, double dst), {
+  return await _wllama_js_ple_read(UTF8ToString(Number(path_ptr)), offsets, count, dst);
+});
+
 // -1 if JS does not have this file
 EM_JS(double, js_file_size_impl, (const char *path_ptr), {
   return _wllama_js_file_size(UTF8ToString(Number(path_ptr)));

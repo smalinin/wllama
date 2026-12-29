@@ -46,10 +46,25 @@ static inline v128_t tvq_dot16(v128_t acc, v128_t w, const int8_t * q) {
 
 static inline int tvq_row(const uint8_t * p, const uint8_t * table, const int8_t * q, int k, int type) {
     int width = type == WLLAMA_TVQ4 ? 32 : 64;
-    int bytes = type == WLLAMA_TVQ25 ? 20 : type == WLLAMA_TVQ3 ? 24 : 16;
+    int bytes = tvq_step(type);
     int n = tvq_codebook_bytes(type) / 2;
     v128_t sum = wasm_i32x4_splat(0);
     for (int j = 0; j < k; j += width, p += bytes * 4) {
+        if (type == WLLAMA_TVQ15) {
+            const v128_t lo = wasm_v128_load64_splat(p);
+            const v128_t bits = wasm_i8x16_make(1,2,4,8,16,32,64,-128,1,2,4,8,16,32,64,-128);
+            for (int h = 0; h < 2; ++h) {
+                v128_t pair = wasm_u8x16_shr(lo, 4*h);
+                pair = wasm_i64x2_shuffle(pair, wasm_u8x16_shr(pair, 2), 0, 3);
+                v128_t hi = wasm_i64x2_make((uint64_t)p[8+2*h] * 0x0101010101010101ULL,
+                                            (uint64_t)p[9+2*h] * 0x0101010101010101ULL);
+                v128_t mask = wasm_i8x16_eq(wasm_v128_and(hi, bits), bits);
+                v128_t idx = wasm_v128_or(wasm_v128_and(pair, wasm_i8x16_splat(3)), wasm_v128_and(mask, wasm_i8x16_splat(4)));
+                sum = tvq_dot16(sum, tvq_lookup(table, 8, idx), q + j + 32*h);
+                sum = tvq_dot16(sum, tvq_lookup(table+8, 8, idx), q + j + 32*h + 16);
+            }
+            continue;
+        }
         const v128_t packed = wasm_v128_load(p);
         v128_t idx[2] = {wasm_v128_and(packed, wasm_i8x16_splat(15)), wasm_u8x16_shr(packed, 4)};
         if (type == WLLAMA_TVQ25) {
@@ -84,7 +99,7 @@ static void tvq_forward(const struct ggml_compute_params * params, struct ggml_t
     const struct ggml_tensor * ids = dst->op == GGML_OP_MUL_MAT_ID ? dst->src[2] : NULL;
     const int k = w->ne[0], n = w->ne[1];
     const bool mixed = tvq_mixed(w->type);
-    GGML_ASSERT(!mixed || (ids && w->ne[2] == 160));
+    GGML_ASSERT(!mixed || (ids && w->ne[2] == (w->type == WLLAMA_TVQ_MIX128 ? 256 : 160)));
     GGML_ASSERT(x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && k <= 8192 && k % 256 == 0);
     GGML_ASSERT(n % 4 == 0 && ggml_is_contiguous(w) && dst->ne[3] == 1 && x->nb[0] == 4);
     int8_t q[8192];
@@ -98,14 +113,14 @@ static void tvq_forward(const struct ggml_compute_params * params, struct ggml_t
         int type = w->type;
         size_t offset = e * w->nb[2];
         if (mixed) {
-            // The low bit of each byte offset selects TVQ4 instead of TVQ2.5.
+            static const int codes[] = {WLLAMA_TVQ25, WLLAMA_TVQ4, WLLAMA_TVQ15, WLLAMA_TVQ2};
             const uint32_t entry = ((const uint32_t *)w->data)[e];
-            type = (entry & 1u) ? WLLAMA_TVQ4 : WLLAMA_TVQ25;
-            offset = entry & ~1u;
+            type = codes[entry & 3u];
+            offset = entry & ~3u;
             GGML_ASSERT(offset % 4 == 0 && offset >= w->ne[2] * sizeof(uint32_t));
         }
         const int cb = tvq_codebook_bytes(type);
-        const int step = type == WLLAMA_TVQ25 ? 20 : type == WLLAMA_TVQ3 ? 24 : 16;
+        const int step = tvq_step(type);
         const size_t strip = k / (type == WLLAMA_TVQ4 ? 32 : 64) * step * 4;
         const size_t bytes = 4 + cb + 2 * k + k / 8 + 2 * n + strip * (n / 4);
         GGML_ASSERT(mixed ? (offset <= w->nb[3] && bytes <= w->nb[3] - offset) : bytes <= w->nb[2]);

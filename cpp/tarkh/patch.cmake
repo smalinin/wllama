@@ -8,6 +8,20 @@ function(tvq_replace needle replacement)
     set(source "${source}" PARENT_SCOPE)
 endfunction()
 
+# Individual buffers fit in wasm32. The total across shards or devices can exceed 4 GiB.
+foreach(header llama-model-loader.h llama-model.h)
+    set(file "${WLLAMA_LLAMA_DIR}/src/${header}")
+    file(READ "${file}" source)
+    if(header STREQUAL "llama-model-loader.h")
+        tvq_replace("size_t   n_bytes" "uint64_t n_bytes")
+        tvq_replace("size_t size_done" "uint64_t size_done")
+        tvq_replace("size_t size_data" "uint64_t size_data")
+    else()
+        tvq_replace("size_t size() const; // file size" "uint64_t size() const; // file size")
+    endif()
+    file(CONFIGURE OUTPUT "${file}" CONTENT "${source}" @ONLY)
+endforeach()
+
 function(tvq_source target path)
     if(target STREQUAL "wllama")
         set(file "${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/${path}")
@@ -18,7 +32,22 @@ function(tvq_source target path)
     get_filename_component(name "${file}" NAME)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${file}")
     file(READ "${file}" source)
-    if(target STREQUAL "ggml-base")
+    if(name STREQUAL "ggml-alloc.c")
+        # Qwen4 fills the growing pool mask even when short attention skips its consumer.
+        # Check standalone inputs too, or the mask can overwrite the next input (the DFlash replay count).
+        set(needle [=[    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        struct node_alloc * node_alloc = &galloc->node_allocs[i];
+
+        if (!ggml_gallocr_node_needs_realloc]=])
+        tvq_replace("${needle}" "    for (int i = 0; i < graph->n_leafs; i++) {
+        if (!ggml_gallocr_node_needs_realloc(galloc, graph->leafs[i], &galloc->leaf_allocs[i].leaf)) {
+            return true;
+        }
+    }
+
+${needle}")
+    elseif(target STREQUAL "ggml-base")
         set(needle "static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {")
         tvq_replace("${needle}" "#include \"tvq.h\"
 #include \"neutrino.h\"
@@ -36,6 +65,7 @@ ${needle}
     [WLLAMA_TVQ2]  = { .type_name = \"tvq2\",   .blck_size = 256, .type_size = 68,  .is_quantized = true },
     [WLLAMA_TVQ25] = { .type_name = \"tvq2p5\", .blck_size = 256, .type_size = 84,  .is_quantized = true },
     [WLLAMA_TVQ3]  = { .type_name = \"tvq3\",   .blck_size = 256, .type_size = 100, .is_quantized = true },
+    [WLLAMA_TVQ_MIX128] = { .type_name = \"tvq_mix128\", .blck_size = 256, .type_size = 60, .is_quantized = true },
     [WLLAMA_TVQ_MIX56] = { .type_name = \"tvq_mix56\", .blck_size = 256, .type_size = 100, .is_quantized = true },
     [WLLAMA_TVQ_MIX80] = { .type_name = \"tvq_mix80\", .blck_size = 256, .type_size = 108, .is_quantized = true },
     [WLLAMA_TVQ4]  = { .type_name = \"tvq4\",   .blck_size = 256, .type_size = 132, .is_quantized = true },")
@@ -66,6 +96,67 @@ ${needle}
             v = ggml_get_rows(ctx0, v, rows);
         }
     }]=])
+    elseif(name STREQUAL "llama-model.cpp")
+        tvq_replace("size_t n_bytes = 0;" "uint64_t n_bytes = 0;")
+        tvq_replace("size_t llama_model::size() const" "uint64_t llama_model::size() const")
+        tvq_replace("for (auto & [_, bufs] : pimpl->ctxs_bufs) {" [=[for (auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+        uint64_t total = 0;
+        if (bufs.size() == 1 && !ml.no_alloc) {
+            std::vector<ggml_backend_buffer_t> parts;
+            for (auto * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+                if (t->buffer && std::find(parts.begin(), parts.end(), t->buffer) == parts.end()) {
+                    parts.push_back(t->buffer);
+                    total += ggml_backend_buffer_get_size(t->buffer);
+                }
+            }
+        }]=])
+        tvq_replace("ggml_backend_buffer_get_size(buf.get()) / 1024.0" "(total ? total : ggml_backend_buffer_get_size(buf.get())) / 1024.0")
+    elseif(name STREQUAL "qwen4exp.cpp")
+        tvq_replace("#include <cstring>" [=[#include <cstring>
+#include "ple.hpp"
+#include "tvq.h"]=])
+        tvq_replace("if (hparams.ple_n_heads > 0) {
+        // the head ranges are what the gather indexes, so they set the minimum row count
+        int64_t ple_rows" [=[if (hparams.ple_n_heads > 0 && !(output && is_tvq(output->type) && tarkh_ple::mounted())) {
+        int64_t ple_rows]=])
+        tvq_replace("return rows->ne[0] == (int64_t) model.hparams.ple_n_heads" [=[if (external) return external->ne[1] == params.ubatch.n_tokens;
+        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads]=])
+        tvq_replace("ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]" [=[ggml_tensor * rows = nullptr;
+    ggml_tensor * external = nullptr;
+    tarkh_ple table;]=])
+        tvq_replace("ggml_tensor * ple = model.per_layer_tok_embd;" [=[if (external) return table.gather(external, idx);
+        ggml_tensor * ple = model.per_layer_tok_embd;]=])
+        tvq_replace("ple_inp->rows = ggml_new_tensor_1d" [=[if (!model.per_layer_tok_embd) {
+        auto * emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);
+        ggml_set_input(emb);
+        ple_inp->external = emb;
+        res->add_input(std::move(ple_inp));
+        return emb;
+    }
+    ple_inp->rows = ggml_new_tensor_1d]=])
+        # Keep the packed QK projection together. The two slices share one rotation.
+        tvq_replace([=[layer.index_q_proj = create_tensor(tn(LLM_TENSOR_INDEXER_Q_PROJ, "weight", il), { n_embd, hparams.indexer_n_head * idx_dim }, flags);
+            layer.index_k_proj = create_tensor(tn(LLM_TENSOR_INDEXER_K_PROJ, "weight", il), { n_embd, idx_dim }, flags);]=]
+            [=[const bool fused = output && is_tvq(output->type);
+            layer.index_q_proj = create_tensor(tn(LLM_TENSOR_INDEXER_Q_PROJ, "weight", il), { n_embd, (hparams.indexer_n_head + fused) * idx_dim }, flags);
+            if (!fused) layer.index_k_proj = create_tensor(tn(LLM_TENSOR_INDEXER_K_PROJ, "weight", il), { n_embd, idx_dim }, flags);]=])
+        tvq_replace("ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);" [=[ggml_tensor * k_raw;
+    if (model.layers[il].index_k_proj) {
+        k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
+    } else {
+        auto * qk = build_lora_mm(model.layers[il].index_q_proj, cur);
+        const int64_t nq = hparams.indexer_n_head * idx_dim;
+        k_raw = ggml_cont(ctx0, ggml_view_2d(ctx0, qk, idx_dim, n_tokens, qk->nb[1], nq*qk->nb[0]));
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, qk, nq, n_tokens, qk->nb[1], 0));
+    }]=])
+        tvq_replace("ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);"
+            "ggml_tensor * q = model.layers[il].index_k_proj ? build_lora_mm(model.layers[il].index_q_proj, cur) : cur;")
+        # Keep the pooled keys for longer prompts. Below top_k, the causal mask already selects every visible key.
+        set(needle "ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));")
+        tvq_replace("${needle}" "${needle}
+    if (!model.layers[il].index_k_proj && inp_kpool->n_kv <= hparams.indexer_top_k && cparams.causal_attn) {
+        return nullptr;
+    }")
     elseif(name STREQUAL "eagle3.cpp")
         # Tarkh fuses normalized hidden and token inputs before the attention projections.
         tvq_replace("const int64_t n_embd_attn_input = 2 * n_embd;" [=[
@@ -129,15 +220,18 @@ ${needle}
         tvq_replace([=[struct webgpu_context_struct {]=] [=[#include "neutrino-groups.hpp"
 struct webgpu_context_struct {
     bool neu_active = false;
+    bool qwen_tvq = false;
+    size_t qwen_begin = 0;
+    std::vector<uint8_t> qwen_params;
     size_t neu_cursor = 0;
     std::vector<neutrino_group> neu_groups;]=])
         tvq_replace([=[    uint32_t num_batched_kernels  = 0;]=] [=[    ctx->neu_cursor = 0;
     uint32_t num_batched_kernels  = 0;]=])
         tvq_replace([=[webgpu_ctx->global_ctx->command_submit_batch_size + WEBGPU_NUM_PARAM_SLOT_SAFETY_MARGIN]=] [=[std::max(neutrino_batch, webgpu_ctx->global_ctx->command_submit_batch_size) + WEBGPU_NUM_PARAM_SLOT_SAFETY_MARGIN]=])
-        tvq_replace([=[if (num_batched_kernels >= ctx->global_ctx->command_submit_batch_size)]=] [=[if (num_batched_kernels >= (ctx->neu_active ? neutrino_batch : ctx->global_ctx->command_submit_batch_size))]=])
+        tvq_replace([=[if (num_batched_kernels >= ctx->global_ctx->command_submit_batch_size)]=] [=[if (num_batched_kernels >= ((ctx->neu_active || ctx->qwen_tvq) ? neutrino_batch : ctx->global_ctx->command_submit_batch_size))]=])
         tvq_replace([=[        std::vector<wgpu::BindGroupEntry> entries            = dispatch.bind_group_entries;]=] [=[        param_offsets.push_back(param_offset);
         neutrino_group * slot = nullptr;
-        if (ctx->neu_active && ctx->neu_cursor < 8192) {
+        if ((ctx->neu_active || ctx->qwen_tvq) && ctx->neu_cursor < 8192) {
             if (ctx->neu_cursor == ctx->neu_groups.size()) ctx->neu_groups.emplace_back();
             slot = &ctx->neu_groups[ctx->neu_cursor++];
             if (slot->matches(dispatch, param_offset)) {
@@ -153,9 +247,29 @@ struct webgpu_context_struct {
         }]=])
         tvq_replace([=[    if (contains_set_rows) {]=] [=[    if (ctx->neu_cursor < ctx->neu_groups.size()) ctx->neu_groups.resize(ctx->neu_cursor);
     if (contains_set_rows) {]=])
+        # Collect Qwen4 uniform slots in WASM so only one upload crosses into JS for each submit.
+        set(needle "ctx->global_ctx->queue.WriteBuffer(ctx->param_arena.buffer, param_offsets[i], dispatches[i].params.data(),")
+        tvq_replace("${needle}" "if (ctx->qwen_tvq) {
+            const size_t size = dispatches[i].params.size() * sizeof(uint32_t);
+            if (!size) continue;
+            if (ctx->qwen_params.empty()) ctx->qwen_begin = param_offsets[i];
+            const size_t offset = param_offsets[i] - ctx->qwen_begin;
+            ctx->qwen_params.resize(offset + size);
+            memcpy(ctx->qwen_params.data() + offset, dispatches[i].params.data(), size);
+            continue;
+        }
+        ${needle}")
+        set(needle "ctx->global_ctx->queue.Submit(1, &commands);
+    num_inflight_batches++;")
+        tvq_replace("${needle}" "if (!ctx->qwen_params.empty()) {
+        ctx->global_ctx->queue.WriteBuffer(ctx->param_arena.buffer, ctx->qwen_begin, ctx->qwen_params.data(), ctx->qwen_params.size());
+        ctx->qwen_params.clear();
+    }
+    ${needle}")
         set(needle "webgpu_pipeline memset_pipeline;")
         tvq_replace("${needle}" "${needle}
-    webgpu_pipeline tvq_rotate, tvq_matmul[4], tvq_mixed_matmul;
+    webgpu_pipeline tvq_rotate, tvq_matmul[4], tvq_mixed_matmul, qwen_indexer;
+    webgpu_pipeline tvq_pack, tvq_routed, tvq_dense;
     webgpu_pipeline neu_rotate, neu_matmul, neu_dense, neu_grouped, neu_moe, neu_pair;
     wgpu::Buffer packed_scratch;
     uint32_t neu_dispatches = 0;
@@ -169,6 +283,7 @@ ${needle}")
         tvq_replace("${needle}" "if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && (is_tvq(src0->type) || is_neutrino(src0->type))) {
         return packed_encode(ctx, node);
     }
+    if (node->op == GGML_OP_LIGHTNING_INDEXER) return qwen_indexer(ctx, node);
     if (ctx->neu_active && (node->op == GGML_OP_ADD || node->op == GGML_OP_UNARY)) {
         if (auto cmd = neu_pair(ctx, cgraph, node_idx, num_encoded_ops)) return cmd;
     }
@@ -181,6 +296,7 @@ ${needle}")
         tvq_replace("${needle}" "if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) && (is_tvq(src0->type) || is_neutrino(src0->type))) {
         return packed_supports(op);
     }
+    if (op->op == GGML_OP_LIGHTNING_INDEXER) return qwen_indexer_supports(op);
     ${needle}")
     endif()
     set(out "${CMAKE_CURRENT_BINARY_DIR}/tvq-${name}")
@@ -193,15 +309,18 @@ endfunction()
 
 tvq_source(llama src/llama-graph.cpp)
 tvq_source(llama src/llama-model-loader.cpp)
+tvq_source(llama src/llama-model.cpp)
 tvq_source(llama src/llama-vocab.cpp)
+tvq_source(llama src/models/qwen4exp.cpp)
 tvq_source(llama src/models/eagle3.cpp)
 tvq_source(llama src/llama-arch.cpp)
 tvq_source(llama src/llama-kv-cache-iswa.cpp)
 tvq_source(llama src/models/dflash.cpp)
 tvq_source(ggml-base ggml/src/ggml.c)
+tvq_source(ggml-base ggml/src/ggml-alloc.c)
 tvq_source(ggml-cpu ggml/src/ggml-cpu/ggml-cpu.c)
 if(TARGET ggml-webgpu)
-    foreach(shader params rotate matmul)
+    foreach(shader params rotate matmul prefill indexer)
         set(path "${CMAKE_CURRENT_LIST_DIR}/${shader}.wgsl")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
         file(READ "${path}" ${shader})
@@ -228,7 +347,9 @@ fn neu_dot4(a: u32, b: u32) -> i32 {
     return sum;
 }
 ${neu_trellis}${neu_scalar})wgsl\";
+         static const char * qwen_indexer_src = R\"wgsl(${indexer})wgsl\";
          static const char * tvq_rotate_src = R\"wgsl(${params}${rotate})wgsl\";
+         static const char * tvq_prefill_src = R\"wgsl(${params}${prefill})wgsl\";
          static const char * tvq_matmul_src = R\"wgsl(${params}${matmul})wgsl\";" @ONLY)
     tvq_source(ggml-webgpu ggml/src/ggml-webgpu/ggml-webgpu.cpp)
 endif()

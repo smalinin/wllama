@@ -213,11 +213,18 @@
     <button id="btn_load_remote">Load remote model (Qwen3.5-0.8B)</button><br />
     <small>Downloads ~530MB from Hugging Face</small><br /><br />
 
-    Or pick a local GGUF or MiniCPM5 Tarkh-v2 or v2-L file:<br />
-    <input type="file" id="btn_pick_files" accept=".gguf,.tarkh" />
+    Pick a GGUF, MiniCPM5 Tarkh, or Qwen4 M with qwen4_ple.tarkh and an optional DFlash-2 GGUF.<br />
+    <input type="file" id="btn_pick_files" accept=".gguf,.tarkh" multiple />
     <select id="device" aria-label="Local model device">
       <option value="999">WebGPU (automatic fallback)</option>
       <option value="0">WASM CPU</option>
+    </select>
+    <label><input id="ple_ram" type="checkbox" checked /> Preload Qwen4 PLE in RAM (+5.1 GiB)</label>
+    <label for="indexer_top_k">Qwen4 indexer top-k</label>
+    <select id="indexer_top_k">
+      <option value="">From model</option>
+      <option value="2048">2048</option>
+      <option value="4096">4096</option>
     </select>
     <br /><br />
 
@@ -650,7 +657,7 @@
         }
       }
 
-      async function loadLocalFile(file) {
+      async function loadLocalFiles(files) {
         setStatus('Loading local file…');
         wllama = new Wllama(CONFIG_PATHS);
         // when running demo locally, we want to point the compat to local for debugging; when deployed, we point it to CDN
@@ -662,16 +669,27 @@
           wllama.setCompat('default');
         }
         try {
-          const tarkh = file.name.toLowerCase().endsWith('.tarkh');
-          await wllama.loadModel([file], {
-            n_gpu_layers: Number(document.getElementById('device').value),
-            ...(tarkh && {
-              n_ctx: 2048,
-              n_batch: 128,
-              n_ubatch: 128,
+          const tarkh = files.filter((f) => /\.tarkh$/i.test(f.name));
+          const qwen4 = tarkh.length === 2;
+          const gpu = Number(document.getElementById('device').value);
+          const ple = document.getElementById('ple_ram');
+          const indexer = document.getElementById('indexer_top_k');
+          await wllama.loadModel(files, {
+            n_gpu_layers: gpu,
+            tarkh_ple_in_ram: ple.checked,
+            tarkh_indexer_top_k: Number(indexer.value) || undefined,
+            ...(tarkh.length > 0 && {
+              n_ctx: qwen4 ? 4096 : 2048,
+              n_batch: qwen4 && gpu ? 512 : 128,
+              n_ubatch: qwen4 ? (gpu ? 512 : 64) : 128,
               default_template_kwargs: { enable_thinking: false },
             }),
           });
+          ple.disabled = indexer.disabled = true;
+          // An animated spinner can stall Qwen4 WebGPU in Chrome. Keep the status text.
+          if (qwen4 && gpu) {
+            elemSpinnerWrap.querySelector('.spinner').style.display = 'none';
+          }
           setStatus('Model loaded!');
           setRunDisabled(false);
         } catch (err) {
@@ -731,11 +749,11 @@
       };
 
       elemBtnPickFiles.onchange = async (e) => {
-        const file = e.target.files[0];
-        if (!file) return;
+        const files = Array.from(e.target.files);
+        if (!files.length) return;
         elemBtnLoadRemote.disabled = true;
         elemBtnPickFiles.disabled = true;
-        await loadLocalFile(file);
+        await loadLocalFiles(files);
       };
 
       document.querySelectorAll('.demo-btn').forEach((btn) => {

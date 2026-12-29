@@ -206,7 +206,9 @@ export class ProxyToWorker {
   // rpc: channels are SharedArrayBuffer rings to the rpc workers, env is set before the wasm starts
   async moduleInit(
     ggufFiles: { name: string; blob: Blob }[],
-    rpc?: RpcInitOptions
+    rpc?: RpcInitOptions,
+    ple?: Blob,
+    pleInRam = true
   ): Promise<void> {
     let wasmModule: WebAssembly.Module;
     let moduleCode: string;
@@ -229,6 +231,7 @@ export class ProxyToWorker {
       pathConfig: {
         'wllama.wasm': this.resources.wasmPath,
       },
+      pleInRam: !!ple && pleInRam,
       nbThread: this.nbThread,
       compat: this.resources.compat,
     };
@@ -265,6 +268,7 @@ export class ProxyToWorker {
       callbackId: this.taskId++,
     });
 
+    if (ple) await this.fileAdd('qwen4.ple', ple.size, ple);
     // without async read, the worker reads the Blob itself
     for (const file of ggufFiles) {
       await this.fileAdd(
