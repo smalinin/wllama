@@ -22,13 +22,14 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
     auto & gpu = *ctx->global_ctx;
     const bool neu = is_neutrino(w->type);
     if (neu && ctx->batch_compute_passes) ctx->neu_active = true;
-    if (w->type == WLLAMA_TVQ_MIX128 && ctx->batch_compute_passes) ctx->qwen_tvq = true;
+    const bool qwen_experts = ids && w->ne[2] == 256 && (w->type == WLLAMA_TVQ_MIX128 || w->type == WLLAMA_TVQ2);
+    if (qwen_experts && ctx->batch_compute_passes) ctx->qwen_tvq = true;
     const bool mixed = tvq_mixed(w->type);
     const uint32_t cb = neu ? uint32_t(w->type) : mixed ? 0 : tvq_codebook_bytes(w->type);
     const uint32_t count = dst->ne[1] * dst->ne[2];
     const bool grouped = neu && ids && count >= 256 && (w->ne[0] == 1152 || w->ne[0] == 2304);
     const bool dense = neu && cb >= NEU_NF4 && cb <= NEU_NF5 && count >= 32 && gpu.capabilities.supports_dot_product;
-    const bool routed = w->type == WLLAMA_TVQ_MIX128 && dst->ne[2] >= 4;
+    const bool routed = qwen_experts && dst->ne[2] >= 4;
     const bool tile = w->type == WLLAMA_TVQ25 && !ids && count >= 4;
     const bool prefill = (routed || tile) && gpu.capabilities.supports_dot_product;
     auto & rotate = prefill ? gpu.tvq_pack : neu ? gpu.neu_rotate : gpu.tvq_rotate;

@@ -98,7 +98,7 @@ fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) g: ve
             scratch[data+v*(p.k/4u)+j] = q.x | (q.y<<8u) | (q.z<<16u) | (q.w<<24u);
         }
         // One table per routed vector, or one shared table for a dense projection.
-        if (p.cb==0u || v==0u) {
+        if (p.expertStride!=0u || v==0u) {
             let table = data + p.count*(p.k/4u) + v*256u;
             let lut = (base+1u)*4u;
             let size = cb/2u;

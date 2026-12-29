@@ -1,16 +1,16 @@
 # Tarkh in the browser
 
-## Qwen4-35B-A3B Tarkh v2-M
+## Qwen4-35B-A3B Tarkh v2 and v2-M
 
 In the [basic demo](../examples/basic/), select the device and KV cache format first.
-Select both local files together, in either order.
+Select one checkpoint and the PLE table together, in either order. The loader reads the quantization recipe from the header.
 
-- `Qwen4-35B-A3B-Tarkh-v2-M.tarkh` contains the text model and tokenizer.
+- Use `Qwen4-35B-A3B-Tarkh-v2.tarkh` or `Qwen4-35B-A3B-Tarkh-v2-M.tarkh` for the text model and tokenizer.
 - `qwen4_ple.tarkh` contains the required n-gram embedding table.
 
 Use the default build with JSPI. For WASM CPU, serve the page with cross-origin isolation
 and enable multiple threads. The loader distributes weights across RPC workers.
-For WebGPU, allow room for about 8.5 GiB of model buffers plus the caches, scratch space and browser.
+WebGPU model buffers use about 9.31 GiB for v2 and 8.47 GiB for v2-M. Allow extra space for caches, scratch buffers and the browser.
 
 ```js
 const files = Array.from(document.querySelector('input[type=file]').files);
@@ -38,12 +38,12 @@ By default, the worker preloads all 128 PLE shards for faster prefill (`tarkh_pl
 To reduce memory use, set `tarkh_ple_in_ram: false` in `loadModel` or uncheck **Preload Qwen4 PLE in RAM** before selecting the files in Basic, Tools or Multimodal.
 In this mode, the worker reads rows in parallel and caches up to 32768 packed rows (about 4 MiB plus JS overhead).
 In both modes, the table stays outside the WASM heap and GPU weight buffers.
-MFlashKV is disabled for Qwen4 M.
+MFlashKV is disabled for both Qwen4 variants.
 
 ### Qwen4 attention indexer
 
 Choose **Qwen4 indexer top-k** in Basic, Tools or Multimodal before selecting the model.
-The default reads `indexer_budget` from the checkpoint (2048 for v2-M). Set `tarkh_indexer_top_k` to 2048 or 4096 to override it for one load on WebGPU or WASM.
+The default reads `indexer_budget` from the checkpoint (2048 for both variants). Set `tarkh_indexer_top_k` to 2048 or 4096 to override it for one load on WebGPU or WASM.
 This sets `qwen4exp.attention.indexer.top_k` in the in-memory GGUF. Leave the same key out of `kv_overrides`.
 
 ```js
@@ -122,7 +122,7 @@ For short contexts Qwen4 uses a causal mask and still updates the pooled keys.
 When the KV cache span exceeds 2048 cells the indexer selects the relevant blocks.
 
 ```sh
-node scripts/test-tarkh.mjs /path/to/Qwen4-35B-A3B-Tarkh-v2-M.tarkh both /path/to/qwen4_ple.tarkh q8_0
+node scripts/test-tarkh.mjs /path/to/Qwen4-35B-A3B-Tarkh-v2.tarkh both /path/to/qwen4_ple.tarkh q8_0
 # Include the image-based tool call
 node scripts/test-tarkh.mjs /path/to/Qwen4-35B-A3B-Tarkh-v2-M.tarkh gpu /path/to/qwen4_ple.tarkh q8_0 /path/to/mmproj-BF16.gguf
 ```
@@ -345,7 +345,8 @@ Only the end of the tensor has padding. Type 140 reserves 100 bytes per 256 weig
 with 56 TVQ4 experts. Type 141 reserves 108 bytes for layers with 80 TVQ4 experts.
 Both backends use the original expert IDs and evaluate only the selected experts.
 
-For Qwen4 M, type 142 reserves 60 bytes per 256 weights. Each mixed projection uses 256 offsets.
+Qwen4 v2 uses uniform TVQ2 routed experts in all 40 layers. Its PLE key and value projections share an input permutation.
+For Qwen4 v2-M, type 142 reserves 60 bytes per 256 weights. Each mixed projection uses 256 offsets.
 The two low bits hold tag 2 for TVQ1.5 or tag 3 for TVQ2. The first and last layers use uniform TVQ2 experts.
 
 The SIMD and WGSL kernels rotate the input in blocks of 256 and quantize activations to INT8.
@@ -353,7 +354,7 @@ Packed model weights stay in TVQ1.5, TVQ2, TVQ2.5, TVQ3 or TVQ4 throughout infer
 WebGPU uses four radix-4 Hadamard stages per block. Each of the 64 lanes processes four values.
 WebGPU caches one matrix multiplication pipeline per uniform format with a fixed codebook size.
 The mixed pipeline reads the format of the selected expert from the index.
-For batches of at least four tokens on devices with packed INT8 dot products, Qwen4 M packs the rotated input and looks up four weights at a time.
+For batches of at least four tokens on devices with packed INT8 dot products, both Qwen4 variants pack the rotated input and look up four weights at a time.
 Dense TVQ2.5 projections reuse the decoded weights across four inputs. Each mixed TVQ1.5 or TVQ2 projection uses the codebook of the selected expert.
 Single-token decoding and devices without this feature use the standard TVQ kernels.
 

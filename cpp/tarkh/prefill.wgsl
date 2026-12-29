@@ -13,8 +13,10 @@ fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) g: ve
     let first = (group/(p.n/4u))*select(4u,1u,routed);
     if (first>=p.count) { return; }
     let entry = scratch[first*(p.k+2u)+p.k];
-    let base = select(p.w,p.w+(entry>>2u),routed);
-    let tiny = routed && (entry&3u)==2u;
+    // Mixed experts store a tagged byte offset. Uniform matrices store the base in words.
+    let mixed = p.cb==0u;
+    let base = select(entry,p.w+(entry>>2u),mixed);
+    let tiny = mixed && (entry&3u)==2u;
     let cb = select(64u,select(32u,16u,tiny),routed);
     let scales = base+1u+cb/4u+p.k/2u+p.k/32u;
     let step = select(5u,select(4u,3u,tiny),routed);

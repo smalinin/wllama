@@ -771,7 +771,7 @@ export class Wllama {
           params.spec_type &&
           !['draft-dflash', 'draft-dflash2'].includes(params.spec_type)
         ) {
-          throw new Error('Qwen4 M requires draft-dflash2');
+          throw new Error('Qwen4 Tarkh requires draft-dflash2');
         }
         params.spec_type = 'draft-dflash2';
         params.spec_draft_ngl ??= params.n_gpu_layers ?? -1;

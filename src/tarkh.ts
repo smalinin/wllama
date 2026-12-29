@@ -38,7 +38,11 @@ type Tensor = {
   scale: Span;
 };
 type Manifest = {
-  recipe?: { v21_recipe?: string };
+  recipe?: {
+    v21_recipe?: string;
+    role_codes?: { attn?: string; default?: string };
+    head?: string;
+  };
   format: string;
   version: number;
   model_type: string;
@@ -534,6 +538,34 @@ export async function dsparkWeights(file: Blob) {
   return { weights, ids };
 }
 
+type Qwen4Variant = 'v2' | 'v2-M';
+
+export function qwen4Variant(recipe: Manifest['recipe']): Qwen4Variant {
+  if (recipe?.v21_recipe === 'M-NEON-128-L0hot-D4sh') return 'v2-M';
+  check(
+    recipe?.v21_recipe === undefined &&
+      recipe?.role_codes?.attn === 'tvq2p5' &&
+      recipe.role_codes.default === 'tvq2' &&
+      recipe.head === 'tvq3',
+    'expected Qwen4 v2 or v2-M'
+  );
+  return 'v2';
+}
+
+export function qwen4LayerFormats(variant: Qwen4Variant, layer: number) {
+  const edge = layer === 0 || layer === 39;
+  const mobile = variant === 'v2-M';
+  const attn = mobile && edge ? 'tvq4' : 'tvq2p5';
+  const mlp = mobile ? attn : edge ? 'tvq2p5' : 'tvq2';
+  return {
+    mixed: mobile && !edge,
+    attn,
+    mlp,
+    shared: mobile ? 'tvq4' : mlp,
+    ple: mobile ? 'tvq4' : 'tvq2',
+  } as const;
+}
+
 export function qwen4IndexerTopK(budget: unknown, override?: number) {
   check(budget === 2048 || budget === 4096, 'Qwen4 indexer_budget');
   const topK = override === undefined ? budget : override;
@@ -633,7 +665,7 @@ export async function prepareTarkhFiles(
     files.length === 1
       ? await prepareTarkh(files[0], pack, ple, indexerTopK)
       : null;
-  check(!ple || converted, 'PLE requires Qwen4 M');
+  check(!ple || converted, 'PLE requires Qwen4 Tarkh');
   check(!pack || converted, spec + ' requires MiniCPM5 Tarkh-v2');
   const modelFiles: Blob[] = converted ?? files;
   if (sidecar) modelFiles.push(sidecar);
@@ -694,7 +726,7 @@ export async function prepareTarkh(
     'header length'
   );
   const h: Manifest = JSON.parse(await blob.slice(16, start).text());
-  check(h.model_type !== 'qwen4_ple_table', 'PLE requires Qwen4 M');
+  check(h.model_type !== 'qwen4_ple_table', 'PLE requires Qwen4 Tarkh');
   check(
     h.format === 'tarkh' &&
       h.version === 1 &&
@@ -867,7 +899,10 @@ export async function prepareTarkh(
       data: fromBlob(data),
     });
   }
-  async function qwen4Weights(c: Record<string, unknown>) {
+  async function qwen4Weights(
+    c: Record<string, unknown>,
+    variant: Qwen4Variant
+  ) {
     check(
       c?.model_type === 'qwen4_moe_text' &&
         c.hidden_size === 2048 &&
@@ -889,7 +924,7 @@ export async function prepareTarkh(
         c.heads_per_ngram === 8 &&
         Array.isArray(c.ple_layer_ids) &&
         c.ple_layer_ids.join() === '2',
-      'Qwen4 M configuration'
+      'Qwen4 configuration'
     );
     const base = 'model.language_model.';
     const e = tensor(base + 'embed_tokens.weight', 'int8row', 248320, 2048);
@@ -922,9 +957,15 @@ export async function prepareTarkh(
     for (let i = 0; i < 40; i++) {
       const src = base + 'layers.' + i + '.',
         dst = 'blk.' + i + '.';
-      const mixed = i !== 0 && i !== 39;
-      const code = mixed ? 'tvq2p5' : 'tvq4';
+      const {
+        mixed,
+        attn,
+        mlp,
+        shared,
+        ple: pleCode,
+      } = qwen4LayerFormats(variant, i);
       for (const role of ['attn', 'mlp']) {
+        const code = role === 'attn' ? attn : mlp;
         const hc = src + role + '_hyper_connection.',
           out = dst + 'hc_' + (role === 'mlp' ? 'ffn' : 'attn') + '_';
         await exact(out + 'norm.weight', hc + 'hc_norm.weight', 8192);
@@ -945,8 +986,8 @@ export async function prepareTarkh(
       }
       if (i === 1) {
         const p = src + 'ple.';
-        linear(dst + 'ple_key', p + 'key_proj.weight', 8192, 2048, 'tvq4');
-        linear(dst + 'ple_value', p + 'value_proj.weight', 2048, 2048, 'tvq4');
+        linear(dst + 'ple_key', p + 'key_proj.weight', 8192, 2048, pleCode);
+        linear(dst + 'ple_value', p + 'value_proj.weight', 2048, 2048, pleCode);
         for (const name of ['norm_conv', 'norm_key', 'norm_query'])
           await exact(
             dst + 'ple_' + name + '.weight',
@@ -963,15 +1004,15 @@ export async function prepareTarkh(
             a + name + '_proj.weight',
             name === 'q' ? 8192 : 512,
             2048,
-            code
+            attn
           );
-        linear(dst + 'attn_output', a + 'o_proj.weight', 2048, 4096, code);
+        linear(dst + 'attn_output', a + 'o_proj.weight', 2048, 4096, attn);
         linear(
           dst + 'indexer.q_proj',
           a + 'indexer.index_qk_proj.weight',
           640,
           2048,
-          code
+          attn
         );
         for (const name of ['q', 'k']) {
           await exact(
@@ -987,9 +1028,9 @@ export async function prepareTarkh(
         }
       } else {
         const a = src + 'linear_attn.';
-        linear(dst + 'attn_qkv', a + 'in_proj_qkv.weight', 8192, 2048, code);
-        linear(dst + 'attn_gate', a + 'in_proj_z.weight', 4096, 2048, code);
-        linear(dst + 'ssm_out', a + 'out_proj.weight', 2048, 4096, code);
+        linear(dst + 'attn_qkv', a + 'in_proj_qkv.weight', 8192, 2048, attn);
+        linear(dst + 'attn_gate', a + 'in_proj_z.weight', 4096, 2048, attn);
+        linear(dst + 'ssm_out', a + 'out_proj.weight', 2048, 4096, attn);
         await exact(dst + 'ssm_conv1d.weight', a + 'conv1d.weight', 8192, 1, 4);
         await exact(dst + 'ssm_a', a + 'A_log', 32);
         await exact(dst + 'ssm_dt.bias', a + 'dt_bias', 32);
@@ -1018,7 +1059,7 @@ export async function prepareTarkh(
           src + 'mlp.shared_expert.' + p + '_proj.weight',
           n,
           k,
-          'tvq4'
+          shared
         );
         const name = dst + 'ffn_' + p + '_exps.weight',
           shape = [k, n, 256];
@@ -1049,15 +1090,13 @@ export async function prepareTarkh(
   if (h.model_type === 'qwen4_moe') {
     check(
       !pack && ple,
-      'Qwen4 M requires qwen4_ple.tarkh without a MiniCPM5 draft'
+      'Qwen4 requires qwen4_ple.tarkh without a MiniCPM5 draft'
     );
-    check(
-      h.recipe?.v21_recipe === 'M-NEON-128-L0hot-D4sh',
-      'expected Qwen4 v2-M'
-    );
+    const variant = qwen4Variant(h.recipe);
     const topK = qwen4IndexerTopK(cfg.text_config?.indexer_budget, indexerTopK);
-    await qwen4Weights(cfg.text_config);
-    await finishUnits(403);
+    await qwen4Weights(cfg.text_config, variant);
+    // In v2 the two PLE projections share one input permutation.
+    await finishUnits(variant === 'v2' ? 402 : 403);
     const ranks = h.files['tiktoken.model'];
     check(ranks?.nbytes > 0 && ranks.nbytes < 8 * 1024 ** 2, 'tiktoken.model');
     const tok = await json('tokenizer_config.json', 65536);
@@ -1067,7 +1106,8 @@ export async function prepareTarkh(
         await span(ranks, ranks.nbytes).text(),
         tok.added_tokens_decoder,
         ple,
-        topK
+        topK,
+        variant
       )
     );
   }
@@ -1368,12 +1408,13 @@ function qwen4Metadata(
   ranks: string,
   added: Record<string, { content: string; special: boolean }>,
   ple: QwenPle,
-  topK: 2048 | 4096
+  topK: 2048 | 4096,
+  variant: Qwen4Variant
 ) {
   const { w, key, str, uint, flag, array, finish } = metadataWriter();
   const pre = 'qwen4exp.';
   str('general.architecture', 'qwen4exp');
-  str('general.name', 'Qwen4-35B-A3B-Tarkh-v2-M');
+  str('general.name', 'Qwen4-35B-A3B-Tarkh-' + variant);
   uint('general.file_type', formats.tvq2[0]);
   str('general.type', 'model');
   for (const [k, v] of Object.entries({

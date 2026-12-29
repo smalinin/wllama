@@ -12,6 +12,8 @@ import {
   eagleWeights,
   prepareTarkhFiles,
   qwen4IndexerTopK,
+  qwen4Variant,
+  qwen4LayerFormats,
   embedQ8,
   prepareTarkh,
   virtualShard,
@@ -160,6 +162,42 @@ test('indexes Qwen4 M experts with two format bits', async () => {
   expect(() => mixedExperts(experts)).toThrow('expert mix');
   experts[15] = expert('tvq4', 15);
   expect(() => mixedExperts(experts)).toThrow('expert format');
+});
+
+test('selects Qwen4 v2 and v2-M by recipe and rejects unsupported variants', () => {
+  const recipe = {
+    role_codes: { attn: 'tvq2p5', default: 'tvq2' },
+    head: 'tvq3',
+  };
+  expect(qwen4Variant(recipe)).toBe('v2');
+  expect(qwen4Variant({ v21_recipe: 'M-NEON-128-L0hot-D4sh' })).toBe('v2-M');
+  for (const invalid of [
+    undefined,
+    { ...recipe, head: 'tvq4' },
+    { ...recipe, role_codes: { attn: 'tvq2p5', default: 'tvq4' } },
+    { ...recipe, v21_recipe: 'unknown' },
+  ])
+    expect(() => qwen4Variant(invalid)).toThrow('expected Qwen4');
+});
+
+test('maps uniform v2 and mixed v2-M weights including the first and last layers', () => {
+  for (const i of [0, 1, 38, 39]) {
+    const edge = i === 0 || i === 39;
+    expect(qwen4LayerFormats('v2', i)).toEqual({
+      mixed: false,
+      attn: 'tvq2p5',
+      mlp: edge ? 'tvq2p5' : 'tvq2',
+      shared: edge ? 'tvq2p5' : 'tvq2',
+      ple: 'tvq2',
+    });
+    expect(qwen4LayerFormats('v2-M', i)).toEqual({
+      mixed: !edge,
+      attn: edge ? 'tvq4' : 'tvq2p5',
+      mlp: edge ? 'tvq4' : 'tvq2p5',
+      shared: 'tvq4',
+      ple: 'tvq4',
+    });
+  }
 });
 
 test('uses the Qwen4 indexer budget unless overridden at load time', () => {
