@@ -217,21 +217,69 @@ ${needle}
         return;
     }")
     elseif(target STREQUAL "ggml-webgpu")
+        # Use the same packed words as the upstream WGSL decoder.
+        set(tables "${dir}/wgsl-shaders/common_decls.tmpl")
+        set(lib "${dir}/ggml-webgpu-shader-lib.hpp")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${tables}" "${lib}")
+        file(READ "${tables}" wgsl)
+        set(arrays "")
+        foreach(grid iq1_grid iq2xxs_grid iq2xs_grid iq2s_grid)
+            string(REGEX MATCH "const ${grid} = array<u32, ([0-9]+)>[(]([^)]*)[)];" decl "${wgsl}")
+            if(NOT decl)
+                message(FATAL_ERROR "Missing WebGPU table ${grid}")
+            endif()
+            string(APPEND arrays "static constexpr uint32_t ${grid}[] = {${CMAKE_MATCH_2}};\nstatic_assert(sizeof(${grid}) == 4 * ${CMAKE_MATCH_1});\n")
+        endforeach()
+        file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/iq-tables.hpp" CONTENT "${arrays}" @ONLY)
+
+        set(backend "${source}")
+        file(READ "${lib}" source)
+        tvq_replace("struct webgpu_pipeline {" "#include \"iq-grid.hpp\"\nstruct webgpu_pipeline {")
+        foreach(kind mul_mat mul_mat_vec)
+            set(needle "struct ggml_webgpu_${kind}_shader_decisions {")
+            tvq_replace("${needle}" "${needle}\n    iq_grid grid;")
+        endforeach()
+        set(needle "auto processed = preprocessor.preprocess(wgsl_mul_mat_id, defines);
+
+        auto decisions       = std::make_shared<ggml_webgpu_mul_mat_shader_decisions>();")
+        tvq_replace("${needle}" "${needle}\n        decisions->grid.init(device, key.src0_type, processed, 5);")
+        set(needle [=[defines.push_back(std::string("N_EXPERTS=") + std::to_string(key.n_experts));
+
+        auto processed = preprocessor.preprocess(shader_src, defines);
+
+        auto decisions            = std::make_shared<ggml_webgpu_mul_mat_vec_shader_decisions>();]=])
+        tvq_replace("${needle}" "${needle}\n        decisions->grid.init(device, key.src0_type, processed, 4);")
+        file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/tvq-shader-lib.hpp" CONTENT "${source}" @ONLY)
+        set(source "${backend}")
+        tvq_replace([=[#include "ggml-webgpu-shader-lib.hpp"]=] [=[#include "tvq-shader-lib.hpp"]=])
+        set(needle "    uint32_t       output_groups  = CEIL_DIV(dst->ne[0], decisions->outputs_per_wg);")
+        tvq_replace("${needle}" "    const auto & grid = decisions->grid;
+    if (grid.buffer) entries.push_back(ggml_webgpu_make_bind_group_entry(4, grid.buffer, 0, grid.bytes));
+${needle}")
+        set(needle "    // must match `TILE_N_SLOTS` of mul_mat_id_gather.wgsl")
+        tvq_replace("${needle}" "    const auto & grid = main_decisions->grid;
+    if (grid.buffer) main_entries.push_back(ggml_webgpu_make_bind_group_entry(5, grid.buffer, 0, grid.bytes));
+${needle}")
+        # Both MUL_MAT_ID shaders already implement Q2_0. Enable them for F32 activations.
+        tvq_replace([=[case GGML_TYPE_Q1_0:
+                        case GGML_TYPE_Q4_0:]=] [=[case GGML_TYPE_Q1_0:
+                        case GGML_TYPE_Q2_0:
+                        case GGML_TYPE_Q4_0:]=])
         tvq_replace([=[struct webgpu_context_struct {]=] [=[#include "neutrino-groups.hpp"
 struct webgpu_context_struct {
     bool neu_active = false;
-    bool qwen_tvq = false;
-    size_t qwen_begin = 0;
-    std::vector<uint8_t> qwen_params;
+    bool batch_params = false;
+    size_t params_begin = 0;
+    std::vector<uint8_t> staged_params;
     size_t neu_cursor = 0;
     std::vector<neutrino_group> neu_groups;]=])
         tvq_replace([=[    uint32_t num_batched_kernels  = 0;]=] [=[    ctx->neu_cursor = 0;
     uint32_t num_batched_kernels  = 0;]=])
         tvq_replace([=[webgpu_ctx->global_ctx->command_submit_batch_size + WEBGPU_NUM_PARAM_SLOT_SAFETY_MARGIN]=] [=[std::max(neutrino_batch, webgpu_ctx->global_ctx->command_submit_batch_size) + WEBGPU_NUM_PARAM_SLOT_SAFETY_MARGIN]=])
-        tvq_replace([=[if (num_batched_kernels >= ctx->global_ctx->command_submit_batch_size)]=] [=[if (num_batched_kernels >= ((ctx->neu_active || ctx->qwen_tvq) ? neutrino_batch : ctx->global_ctx->command_submit_batch_size))]=])
+        tvq_replace([=[if (num_batched_kernels >= ctx->global_ctx->command_submit_batch_size)]=] [=[if (num_batched_kernels >= ((ctx->neu_active || ctx->batch_params) ? neutrino_batch : ctx->global_ctx->command_submit_batch_size))]=])
         tvq_replace([=[        std::vector<wgpu::BindGroupEntry> entries            = dispatch.bind_group_entries;]=] [=[        param_offsets.push_back(param_offset);
         neutrino_group * slot = nullptr;
-        if ((ctx->neu_active || ctx->qwen_tvq) && ctx->neu_cursor < 8192) {
+        if ((ctx->neu_active || ctx->batch_params) && ctx->neu_cursor < 8192) {
             if (ctx->neu_cursor == ctx->neu_groups.size()) ctx->neu_groups.emplace_back();
             slot = &ctx->neu_groups[ctx->neu_cursor++];
             if (slot->matches(dispatch, param_offset)) {
@@ -247,23 +295,23 @@ struct webgpu_context_struct {
         }]=])
         tvq_replace([=[    if (contains_set_rows) {]=] [=[    if (ctx->neu_cursor < ctx->neu_groups.size()) ctx->neu_groups.resize(ctx->neu_cursor);
     if (contains_set_rows) {]=])
-        # Collect Qwen4 uniform slots in WASM so only one upload crosses into JS for each submit.
+        # Collect uniform slots in WASM so only one upload crosses into JS for each submit.
         set(needle "ctx->global_ctx->queue.WriteBuffer(ctx->param_arena.buffer, param_offsets[i], dispatches[i].params.data(),")
-        tvq_replace("${needle}" "if (ctx->qwen_tvq) {
+        tvq_replace("${needle}" "if (ctx->batch_params) {
             const size_t size = dispatches[i].params.size() * sizeof(uint32_t);
             if (!size) continue;
-            if (ctx->qwen_params.empty()) ctx->qwen_begin = param_offsets[i];
-            const size_t offset = param_offsets[i] - ctx->qwen_begin;
-            ctx->qwen_params.resize(offset + size);
-            memcpy(ctx->qwen_params.data() + offset, dispatches[i].params.data(), size);
+            if (ctx->staged_params.empty()) ctx->params_begin = param_offsets[i];
+            const size_t offset = param_offsets[i] - ctx->params_begin;
+            ctx->staged_params.resize(offset + size);
+            memcpy(ctx->staged_params.data() + offset, dispatches[i].params.data(), size);
             continue;
         }
         ${needle}")
         set(needle "ctx->global_ctx->queue.Submit(1, &commands);
     num_inflight_batches++;")
-        tvq_replace("${needle}" "if (!ctx->qwen_params.empty()) {
-        ctx->global_ctx->queue.WriteBuffer(ctx->param_arena.buffer, ctx->qwen_begin, ctx->qwen_params.data(), ctx->qwen_params.size());
-        ctx->qwen_params.clear();
+        tvq_replace("${needle}" "if (!ctx->staged_params.empty()) {
+        ctx->global_ctx->queue.WriteBuffer(ctx->param_arena.buffer, ctx->params_begin, ctx->staged_params.data(), ctx->staged_params.size());
+        ctx->staged_params.clear();
     }
     ${needle}")
         set(needle "webgpu_pipeline memset_pipeline;")
@@ -282,6 +330,12 @@ ${needle}")
             // no-ops")
         tvq_replace("${needle}" "if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && (is_tvq(src0->type) || is_neutrino(src0->type))) {
         return packed_encode(ctx, node);
+    }
+    // Inkling 2 Mini uses the same SiTU and expert reduction graph as Neutrino.
+    if (node->op == GGML_OP_MUL_MAT_ID && src0->type == GGML_TYPE_Q2_0 && ctx->batch_compute_passes &&
+        src0->ne[0] == 1152 && src0->ne[1] == 2304 && src0->ne[2] == 128 && node->ne[1] == 8) {
+        ctx->batch_params = true;
+        ctx->neu_active = true;
     }
     if (node->op == GGML_OP_LIGHTNING_INDEXER) return qwen_indexer(ctx, node);
     if (ctx->neu_active && (node->op == GGML_OP_ADD || node->op == GGML_OP_UNARY)) {

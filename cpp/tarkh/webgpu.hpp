@@ -23,7 +23,7 @@ static webgpu_encoded_op packed_encode(webgpu_context & ctx, ggml_tensor * dst) 
     const bool neu = is_neutrino(w->type);
     if (neu && ctx->batch_compute_passes) ctx->neu_active = true;
     const bool qwen_experts = ids && w->ne[2] == 256 && (w->type == WLLAMA_TVQ_MIX128 || w->type == WLLAMA_TVQ2);
-    if (qwen_experts && ctx->batch_compute_passes) ctx->qwen_tvq = true;
+    if (qwen_experts && ctx->batch_compute_passes) ctx->batch_params = true;
     const bool mixed = tvq_mixed(w->type);
     const uint32_t cb = neu ? uint32_t(w->type) : mixed ? 0 : tvq_codebook_bytes(w->type);
     const uint32_t count = dst->ne[1] * dst->ne[2];

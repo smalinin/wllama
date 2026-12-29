@@ -1,5 +1,5 @@
 // A fake llama GGUF, split into shards, made in memory: the header is built once, the tensor data is made when a range is read.
-// Weights are Q8_0 with a small scale and random int8, norms are 1.0, so all values are finite.
+// Dense weights use Q8_0. The optional experts use IQ1_S, IQ2_S and Q2_0. Norms are 1.0.
 
 const GGUF_MAGIC = 0x46554747; // "GGUF"
 const ALIGNMENT = 32;
@@ -12,8 +12,12 @@ const T_STRING = 8;
 const T_ARRAY = 9;
 const GGML_F32 = 0;
 const GGML_Q8_0 = 8;
+const GGML_IQ1_S = 19;
+const GGML_IQ2_S = 22;
+const GGML_Q2_0 = 42;
 
 export interface FakeModelParams {
+  q2Experts?: boolean;
   nEmbd: number;
   nFf: number;
   nLayer: number;
@@ -99,7 +103,13 @@ const Q8_PATTERN = (() => {
   }
   return p;
 })();
-const F32_ONE = new Uint8Array([0, 0, 0x80, 0x3f]);
+const patterns: Record<number, Uint8Array> = {
+  [GGML_F32]: new Uint8Array([0, 0, 0x80, 0x3f]),
+  [GGML_Q8_0]: Q8_PATTERN,
+  [GGML_Q2_0]: new Uint8Array([0, 0x28, ...Q8_PATTERN.slice(2, 18)]),
+  [GGML_IQ1_S]: Q8_PATTERN.slice(0, 50),
+  [GGML_IQ2_S]: Q8_PATTERN.slice(0, 82),
+};
 
 // copy `pattern`, read from position `from` (wrapping), into `dest`
 const fillPattern = (dest: Uint8Array, pattern: Uint8Array, from: number) => {
@@ -148,7 +158,7 @@ class FakeShard {
       const a = Math.max(offset, this.start);
       const b = Math.min(offset + t.size, end);
       if (a >= b) continue;
-      const pattern = t.type === GGML_Q8_0 ? Q8_PATTERN : F32_ONE;
+      const pattern = patterns[t.type];
       fillPattern(
         out.subarray(a - this.start, b - this.start),
         pattern,
@@ -161,6 +171,9 @@ class FakeShard {
 
 const tensorSize = (ne: number[], type: number) => {
   const n = ne.reduce((a, b) => a * b, 1);
+  if (type === GGML_IQ1_S || type === GGML_IQ2_S)
+    return (n / 256) * patterns[type].length;
+  if (type === GGML_Q2_0) return (n / 64) * patterns[type].length;
   return type === GGML_Q8_0 ? (n / 32) * Q8_BLOCK : n * 4;
 };
 
@@ -199,7 +212,18 @@ export const makeFakeModel = (p: FakeModelParams): Blob[] => {
       t(`blk.${i}.attn_k.weight`, [nEmbd, nEmbd]),
       t(`blk.${i}.attn_v.weight`, [nEmbd, nEmbd]),
       t(`blk.${i}.attn_output.weight`, [nEmbd, nEmbd]),
-      t(`blk.${i}.ffn_norm.weight`, [nEmbd], GGML_F32),
+      t(`blk.${i}.ffn_norm.weight`, [nEmbd], GGML_F32)
+    );
+    if (p.q2Experts) {
+      tensors.push(
+        t(`blk.${i}.ffn_gate_inp.weight`, [nEmbd, 8]),
+        t(`blk.${i}.ffn_gate_exps.weight`, [nEmbd, nFf, 8], GGML_IQ2_S),
+        t(`blk.${i}.ffn_up_exps.weight`, [nEmbd, nFf, 8], GGML_IQ1_S),
+        t(`blk.${i}.ffn_down_exps.weight`, [nFf, nEmbd, 8], GGML_Q2_0)
+      );
+      continue;
+    }
+    tensors.push(
       t(`blk.${i}.ffn_gate.weight`, [nEmbd, nFf]),
       t(`blk.${i}.ffn_down.weight`, [nFf, nEmbd]),
       t(`blk.${i}.ffn_up.weight`, [nEmbd, nFf])
@@ -229,6 +253,11 @@ export const makeFakeModel = (p: FakeModelParams): Blob[] => {
     if (k === 0) {
       const u32 = (key: string, v: number) => () =>
         w.kv(key, T_U32, () => w.u32(v));
+      if (p.q2Experts)
+        kvs.push(
+          u32('llama.expert_count', 8),
+          u32('llama.expert_used_count', 2)
+        );
       kvs.push(
         () => w.kv('general.architecture', T_STRING, () => w.str('llama')),
         () => w.kv('general.name', T_STRING, () => w.str('fake')),
