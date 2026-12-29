@@ -506,6 +506,7 @@
 
             // Collect full streamed response
             let fullContent = '';
+            let fullReasoning = '';
             const collectedToolCalls = {}; // index → {id, name, arguments}
 
             const streamBody = addStreamingMessage();
@@ -529,6 +530,7 @@
 
               const delta = choice.delta;
 
+              if (delta.reasoning_content) fullReasoning += delta.reasoning_content;
               if (delta.content) {
                 fullContent += delta.content;
                 streamBody.textContent = fullContent;
@@ -568,6 +570,7 @@
               const assistantMsg = {
                 role: 'assistant',
                 content: fullContent || null,
+                ...(fullReasoning && { reasoning_content: fullReasoning }),
                 tool_calls: toolCallsList.map((tc) => ({
                   id: tc.id,
                   type: 'function',

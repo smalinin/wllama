@@ -90,6 +90,7 @@ export interface ChatCompletionToolCall {
 export interface ChatCompletionAssistantMessage {
   role: 'assistant';
   content?: string | null;
+  reasoning_content?: string;
   name?: string;
   tool_calls?: ChatCompletionToolCall[];
 }
@@ -196,6 +197,7 @@ export interface ChatCompletionResponse {
 export interface ChatCompletionChunkDelta {
   role?: 'assistant';
   content?: string | null;
+  reasoning_content?: string;
   tool_calls?: Array<{
     index: number;
     id?: string;

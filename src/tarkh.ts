@@ -95,7 +95,11 @@ export const tarkhChatTemplate: string = String.raw`{{- bos_token }}
       {{- '<|im_end|>\n' }}
     {%- endif %}
   {%- elif not (use_tools and loop.first and m.role == 'system') %}
-    {{- '<|im_start|>' + m.role + '\n' + (m.content or '') }}
+    {{- '<|im_start|>' + m.role + '\n' }}
+    {%- if m.role == 'assistant' and m.reasoning_content and (preserve_thinking is not defined or preserve_thinking) %}
+      {{- '<think>\n' + m.reasoning_content.strip('\n') + '\n</think>\n\n' }}
+    {%- endif %}
+    {{- m.content or '' }}
     {%- if m.tool_calls %}
       {%- for call in m.tool_calls %}
         {%- if not loop.first or m.content %}{{- '\n' }}{%- endif %}

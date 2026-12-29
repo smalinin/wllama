@@ -175,6 +175,9 @@ export const makeFakeModel = (p: FakeModelParams): Blob[] => {
     tokens.push(String.fromCharCode(c));
     types.push(1);
   }
+  // Chat templates separate turns and reasoning blocks with newlines.
+  tokens.push('\n');
+  types.push(1);
   const nVocab = tokens.length;
 
   const t = (name: string, ne: number[], type = GGML_Q8_0): FakeTensor => ({

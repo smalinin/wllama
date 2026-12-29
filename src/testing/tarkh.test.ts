@@ -1,9 +1,11 @@
 import { LLAMA_CPP_WORKER_CODE } from '../workers-code/generated';
+import type { ChatCompletionAssistantMessage } from '../types/oai-compat';
 import { Wllama } from '../wllama';
 import { makeFakeModel, makeGgufHeader } from './fake-gguf';
 import { expect, test } from 'vitest';
 import {
   unpackQ4,
+  tarkhChatTemplate,
   dsparkWeights,
   gatherTvq4,
   mixedExperts,
@@ -220,6 +222,83 @@ test('requires a separate Qwen4 PLE and validates it in either file order', asyn
     [ple, main],
   ])
     await expect(prepareTarkhFiles(files)).rejects.toThrow('layer_multipliers');
+});
+
+test('MiniCPM5 replays reasoning before text and tool calls independently of enable_thinking', async () => {
+  const model = makeFakeModel({
+    nEmbd: 64,
+    nLayer: 2,
+    nHead: 4,
+    nFf: 128,
+    shardSize: 1048576,
+  });
+  const w = new Wllama(
+    { default: '/src/wasm/wllama.wasm' },
+    { suppressNativeLog: true }
+  );
+  try {
+    await w.loadModel(model, {
+      n_gpu_layers: 0,
+      n_threads: 2,
+      n_ctx: 1024,
+      chat_template: tarkhChatTemplate,
+    });
+    const replay = async (
+      assistant: Omit<ChatCompletionAssistantMessage, 'role'>,
+      preserve_thinking?: boolean,
+      toolResult = !!assistant.tool_calls
+    ) => {
+      const result = await w.createChatCompletion({
+        messages: [
+          { role: 'user', content: 'Weather?' },
+          { role: 'assistant', ...assistant },
+          toolResult
+            ? { role: 'tool', tool_call_id: 'a', content: '17' }
+            : { role: 'user', content: 'And tomorrow?' },
+        ],
+        chat_template_kwargs: { enable_thinking: false, preserve_thinking },
+        temperature: 0,
+        max_tokens: 1,
+        cache_prompt: true,
+      });
+      return result.usage;
+    };
+    const content = 'Sunny';
+    const reasoning_content = 'Check Paris';
+    const block = '<think>\nCheck Paris\n</think>\n\n';
+    const plain = await replay({ content });
+    expect(
+      (await replay({ content, reasoning_content: '' })).prompt_tokens
+    ).toBe(plain.prompt_tokens);
+    expect(
+      (await replay({ content, reasoning_content }, false)).prompt_tokens
+    ).toBe(plain.prompt_tokens);
+    const withReasoning = await replay({ content, reasoning_content });
+    expect(withReasoning.prompt_tokens).toBeGreaterThan(plain.prompt_tokens);
+    // An identical prompt reuses the full prefix except for the final token.
+    const inline = await replay({ content: block + content });
+    expect(inline.prompt_tokens_details?.cached_tokens).toBe(
+      withReasoning.prompt_tokens - 1
+    );
+    const tool_calls: ChatCompletionAssistantMessage['tool_calls'] = [
+      {
+        id: 'a',
+        type: 'function',
+        function: { name: 'weather', arguments: '{}' },
+      },
+    ];
+    const call = await replay({ content: null, reasoning_content, tool_calls });
+    const xml = await replay(
+      { content: block + '<function name="weather"></function>' },
+      undefined,
+      true
+    );
+    expect(xml.prompt_tokens_details?.cached_tokens).toBe(
+      call.prompt_tokens - 1
+    );
+  } finally {
+    await w.exit();
+  }
 });
 
 test('ordinary GGUF still loads and generates after format detection', async () => {

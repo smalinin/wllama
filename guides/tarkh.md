@@ -183,6 +183,14 @@ try {
 A direct URL ending in .tarkh can also be passed to loadModelFromUrl with the same options.
 This path needs sufficient origin storage for the original checkpoint.
 
+## MiniCPM5 reasoning history
+
+Keep the complete assistant message in `messages`, including `reasoning_content` when present.
+MiniCPM5 v2 and v2-L wrap this field in `<think>` tags before the answer or tool calls.
+For streaming, concatenate `delta.reasoning_content` separately from `delta.content`.
+Set `chat_template_kwargs.preserve_thinking` to `false` to omit previous reasoning.
+The `enable_thinking` option controls the next response independently.
+
 ## Tool calls
 
 Open the [tools demo](http://localhost:8080/examples/tools/), choose a device and pick one MiniCPM5 file or both Qwen4 Tarkh files. Try the weather prompt. The demo uses simulated weather data.
