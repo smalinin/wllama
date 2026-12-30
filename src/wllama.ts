@@ -707,8 +707,16 @@ export class Wllama {
         params.spec_draft_model,
         params.tarkh_indexer_top_k
       );
-      qwenPle = ple;
-      if (ple) {
+      modelFiles = await prepareBlobs(
+        files,
+        !spec && params.spec_draft_model instanceof Blob
+          ? params.spec_draft_model
+          : undefined,
+        loraBlobs,
+        params.tarkh_indexer_top_k
+      );
+      qwenPle = ple ?? modelFiles.ple;
+      if (qwenPle) {
         if (
           params.tarkh_indexer_top_k !== undefined &&
           params.kv_overrides?.['qwen4exp.attention.indexer.top_k'] !==
@@ -743,13 +751,6 @@ export class Wllama {
         if (dspark) params.spec_draft_p_min ??= 0.4;
         if (params.n_gpu_layers === 0) params.spec_draft_ngl ??= 0;
       }
-      modelFiles = await prepareBlobs(
-        files,
-        !spec && params.spec_draft_model instanceof Blob
-          ? params.spec_draft_model
-          : undefined,
-        loraBlobs
-      );
       // Leave room for the default image token budget and the conversation.
       if (qwenPle && modelFiles.mmproj) {
         params.n_ctx ??= 4096;
@@ -771,7 +772,7 @@ export class Wllama {
           params.spec_type &&
           !['draft-dflash', 'draft-dflash2'].includes(params.spec_type)
         ) {
-          throw new Error('Qwen4 Tarkh requires draft-dflash2');
+          throw new Error('Qwen4 requires draft-dflash2');
         }
         params.spec_type = 'draft-dflash2';
         params.spec_draft_ngl ??= params.n_gpu_layers ?? -1;

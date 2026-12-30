@@ -139,7 +139,7 @@ ${needle}
 #include "tvq.h"]=])
         tvq_replace("if (hparams.ple_n_heads > 0) {
         // the head ranges are what the gather indexes, so they set the minimum row count
-        int64_t ple_rows" [=[if (hparams.ple_n_heads > 0 && !(output && is_tvq(output->type) && tarkh_ple::mounted())) {
+        int64_t ple_rows" [=[if (hparams.ple_n_heads > 0 && !tarkh_ple::mounted()) {
         int64_t ple_rows]=])
         tvq_replace("return rows->ne[0] == (int64_t) model.hparams.ple_n_heads" [=[if (external) return external->ne[1] == params.ubatch.n_tokens;
         return rows->ne[0] == (int64_t) model.hparams.ple_n_heads]=])
@@ -176,7 +176,7 @@ ${needle}
         # Keep the pooled keys for longer prompts. Below top_k, the causal mask already selects every visible key.
         set(needle "ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));")
         tvq_replace("${needle}" "${needle}
-    if (!model.layers[il].index_k_proj && inp_kpool->n_kv <= hparams.indexer_top_k && cparams.causal_attn) {
+    if (inp_kpool->n_kv <= hparams.indexer_top_k && cparams.causal_attn) {
         return nullptr;
     }")
     elseif(name STREQUAL "eagle3.cpp")
@@ -245,7 +245,7 @@ ${needle}
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${tables}" "${lib}")
         file(READ "${tables}" wgsl)
         set(arrays "")
-        foreach(grid iq1_grid iq2xxs_grid iq2xs_grid iq2s_grid)
+        foreach(grid iq1_grid iq2xxs_grid iq2xs_grid iq2s_grid iq3xxs_grid iq3s_grid)
             string(REGEX MATCH "const ${grid} = array<u32, ([0-9]+)>[(]([^)]*)[)];" decl "${wgsl}")
             if(NOT decl)
                 message(FATAL_ERROR "Missing WebGPU table ${grid}")
@@ -257,6 +257,42 @@ ${needle}
         set(backend "${source}")
         file(READ "${lib}" source)
         tvq_replace("struct webgpu_pipeline {" "#include \"iq-grid.hpp\"\nstruct webgpu_pipeline {")
+        # MMVQ uses the same lane counts per block as the floating-point dot kernels.
+        tvq_replace("if (!key.use_mmvq) {" "{")
+        tvq_replace("case GGML_TYPE_Q6_K:
+                    threads_per_block = 16;" "case GGML_TYPE_Q6_K:
+                case GGML_TYPE_IQ4_XS:
+                    threads_per_block = 16;")
+
+        # IQ experts use 16 lanes per 256 weights. Cache the down and gate variants separately.
+        tvq_replace("uint32_t  n_experts;" "uint32_t  n_experts;
+    uint32_t  wg_size;")
+        tvq_replace("num_cols == other.num_cols && vectorized == other.vectorized;"
+            "num_cols == other.num_cols && vectorized == other.vectorized && wg_size == other.wg_size;")
+        set(needle "ggml_webgpu_hash_combine(seed, key.n_experts);
+        ggml_webgpu_hash_combine(seed, key.num_cols);")
+        tvq_replace("${needle}" "${needle}
+        ggml_webgpu_hash_combine(seed, key.wg_size);")
+        set(needle "auto it = mul_mat_id_vec_pipelines.find(key);")
+        tvq_replace("${needle}" "key.wg_size = WEBGPU_MUL_MAT_VEC_WG_SIZE;
+        switch (key.src0_type) {
+            case GGML_TYPE_IQ1_S:
+            case GGML_TYPE_IQ1_M:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
+                while (key.wg_size > 32 && context.src0->ne[0] <= (key.wg_size / 2) * 16) {
+                    key.wg_size /= 2;
+                }
+                break;
+            default: break;
+        }
+        ${needle}")
+        tvq_replace("uint32_t wg_size        = WEBGPU_MUL_MAT_VEC_WG_SIZE;"
+                    "uint32_t wg_size        = key.wg_size;")
+
         foreach(kind mul_mat mul_mat_vec)
             set(needle "struct ggml_webgpu_${kind}_shader_decisions {")
             tvq_replace("${needle}" "${needle}\n    iq_grid grid;")
@@ -352,6 +388,11 @@ ${needle}")
             // no-ops")
         tvq_replace("${needle}" "if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && (is_tvq(src0->type) || is_neutrino(src0->type))) {
         return packed_encode(ctx, node);
+    }
+    // Qwen4 GGUF uses standard quantized experts and bypasses packed_encode.
+    if (node->op == GGML_OP_MUL_MAT_ID && ctx->batch_compute_passes &&
+        src0->ne[0] == 2048 && src0->ne[1] == 512 && src0->ne[2] == 256 && node->ne[1] == 8) {
+        ctx->batch_params = true;
     }
     // Inkling 2 Mini uses the same SiTU and expert reduction graph as Neutrino.
     if (node->op == GGML_OP_MUL_MAT_ID && src0->type == GGML_TYPE_Q2_0 && ctx->batch_compute_passes &&

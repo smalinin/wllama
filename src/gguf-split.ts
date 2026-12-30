@@ -60,6 +60,8 @@ interface GgufTensorInfo {
 interface GgufHeader {
   version: number;
   splitCount: number; // 0 if the key is missing
+  splitNo: number;
+  splitTensors: number;
   arch: string; // general.architecture
   type: string; // general.type
   kvs: GgufKv[];
@@ -146,6 +148,8 @@ const parseHeader = (bytes: Uint8Array): GgufHeader => {
   const kvs: GgufKv[] = [];
   let alignment = 32;
   let splitCount = 0;
+  let splitNo = -1;
+  let splitTensors = 0;
   let arch = '';
   let generalType = '';
   for (let i = 0; i < nKv; i++) {
@@ -156,6 +160,10 @@ const parseHeader = (bytes: Uint8Array): GgufHeader => {
       alignment = r.u32();
     } else if (key === KEY_SPLIT_COUNT && type === GgufType.UINT16) {
       splitCount = r.u16();
+    } else if (key === KEY_SPLIT_NO && type === GgufType.UINT16) {
+      splitNo = r.u16();
+    } else if (key === KEY_SPLIT_TENSORS_COUNT && type === GgufType.INT32) {
+      splitTensors = r.u32();
     } else if (key === 'general.architecture' && type === GgufType.STRING) {
       arch = r.str();
     } else if (key === 'general.type' && type === GgufType.STRING) {
@@ -180,6 +188,8 @@ const parseHeader = (bytes: Uint8Array): GgufHeader => {
   return {
     version,
     splitCount,
+    splitNo,
+    splitTensors,
     arch,
     type: generalType,
     kvs,
@@ -267,7 +277,7 @@ export class Writer {
  * Smaller files and files that are already a split are returned as they are.
  */
 export const splitBigGguf = async (blob: Blob): Promise<Blob[]> => {
-  const { maxFileSize, shardSize } = GGUF_SPLIT_CONFIG;
+  const { maxFileSize } = GGUF_SPLIT_CONFIG;
   if (blob.size < maxFileSize) return [blob];
   const header = await readHeader(blob);
   // a merged file can keep split.count = 1, its split keys are dropped below
@@ -276,6 +286,12 @@ export const splitBigGguf = async (blob: Blob): Promise<Blob[]> => {
       'A shard of a split GGUF is bigger than 4GB, please split the model into smaller shards'
     );
   }
+  return splitGgufData(blob, header);
+};
+
+// Also used after removing a dedicated PLE shard from a split GGUF.
+export const splitGgufData = (blob: Blob, header: GgufHeader): File[] => {
+  const { shardSize } = GGUF_SPLIT_CONFIG;
   const { tensors, alignment, dataStart } = header;
   const dataSize = blob.size - dataStart;
 

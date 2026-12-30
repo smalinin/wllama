@@ -18,6 +18,8 @@ struct iq_grid {
             case GGML_TYPE_IQ2_XXS: name = "iq2xxs_grid"; data = iq2xxs_grid; bytes = sizeof(iq2xxs_grid); break;
             case GGML_TYPE_IQ2_XS:  name = "iq2xs_grid";  data = iq2xs_grid;  bytes = sizeof(iq2xs_grid);  break;
             case GGML_TYPE_IQ2_S:   name = "iq2s_grid";   data = iq2s_grid;   bytes = sizeof(iq2s_grid);   break;
+            case GGML_TYPE_IQ3_XXS: name = "iq3xxs_grid"; data = iq3xxs_grid; bytes = sizeof(iq3xxs_grid); break;
+            case GGML_TYPE_IQ3_S:   name = "iq3s_grid";   data = iq3s_grid;   bytes = sizeof(iq3s_grid);   break;
             default: return;
         }
 

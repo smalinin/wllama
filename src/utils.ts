@@ -1,3 +1,4 @@
+import { qwen4Gguf } from './tarkh';
 import { neutrinoShards } from './neutrino';
 import { readGgufInfo, splitBigGguf } from './gguf-split';
 
@@ -138,7 +139,13 @@ export const MMPROJ_FILE_NAME = 'mmproj.gguf';
 export const DRAFT_FILE_NAME = 'draft.gguf';
 
 export type GgufRole =
-  | { role: 'model'; neutrino?: boolean; dory2?: boolean }
+  | {
+      role: 'model';
+      neutrino?: boolean;
+      dory2?: boolean;
+      qwen4?: boolean;
+      ple?: boolean;
+    }
   | { role: 'mmproj' }
   | { role: 'lora' }
   | { role: 'draft'; spec_type: string };
@@ -153,6 +160,14 @@ export const classifyGguf = async (blob: Blob): Promise<GgufRole> => {
   }
   if (info.arch === 'inkling2_loop' && info.tensorNames.includes('nf_table')) {
     return { role: 'model', neutrino: true };
+  }
+  if (info.splitCount === 2) {
+    if (info.arch === 'qwen4exp') return { role: 'model', qwen4: true };
+    if (
+      info.tensorNames.length === 1 &&
+      info.tensorNames[0] === 'per_layer_token_embd.weight'
+    )
+      return { role: 'model', ple: true };
   }
   if (info.arch === 'clip') return { role: 'mmproj' };
   if (info.type === 'adapter') return { role: 'lora' };
@@ -189,9 +204,11 @@ type ModelShard = { blob: Blob; name: string };
 export const prepareBlobs = async (
   blobsInp: Blob[],
   draftInp?: Blob,
-  lorasInp: Blob[] = []
+  lorasInp: Blob[] = [],
+  indexerTopK?: number
 ): Promise<{
   llm: ModelShard[];
+  ple?: Blob;
   dory2: boolean;
   mmproj: ModelShard | null;
   draft: (ModelShard & { spec_type: string }) | null;
@@ -200,6 +217,7 @@ export const prepareBlobs = async (
 }> => {
   const blobs: Blob[] = [];
   let dory2 = false;
+  let qwen4: Blob | undefined, table: Blob | undefined, ple: Blob | undefined;
   let blobMmproj: Blob | null = null;
   let draft: { blob: Blob; spec_type: string } | null = null;
   const blobLoras: Blob[] = [...lorasInp];
@@ -229,11 +247,22 @@ export const prepareBlobs = async (
       blobs.push(...(await neutrinoShards(blob)));
     } else {
       if (r.dory2) dory2 = true;
+      if (r.qwen4) qwen4 = blob;
+      if (r.ple) table = blob;
       blobs.push(blob);
     }
   }
   if (blobs.length === 0) {
     throw new Error('No model file is given');
+  }
+
+  if (qwen4 && table) {
+    if (blobs.length !== 2) throw new Error('Select only one Qwen4 GGUF pair');
+    const result = await qwen4Gguf(qwen4, table, indexerTopK);
+    ple = result.ple;
+    blobs.splice(0, 2, ...result.files);
+  } else if ((qwen4 || table) && blobs.length === 1) {
+    throw new Error('Select both GGUF shards, including the PLE table');
   }
 
   // a single file of 4GB or more is split into virtual shards
@@ -267,6 +296,7 @@ export const prepareBlobs = async (
 
   return {
     llm,
+    ...(ple && { ple }),
     dory2,
     mmproj,
     draft: draftShard,

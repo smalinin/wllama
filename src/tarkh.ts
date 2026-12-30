@@ -6,6 +6,7 @@ import {
   type Layout,
   layout,
   readHeader,
+  splitGgufData,
   shards,
   virtualShard,
 } from './gguf-split';
@@ -39,6 +40,8 @@ type Tensor = {
 };
 type Manifest = {
   recipe?: {
+    code?: string;
+    shards?: number;
     v21_recipe?: string;
     role_codes?: { attn?: string; default?: string };
     head?: string;
@@ -576,6 +579,54 @@ export function qwen4IndexerTopK(budget: unknown, override?: number) {
   return topK;
 }
 
+// Qwen4 GSQ-RCO stores the full PLE in the second GGUF. Only the main weights go through wasm32 files.
+export async function qwen4Gguf(main: Blob, table: Blob, topK?: number) {
+  const h = await readHeader(main);
+  const p = await readHeader(table);
+  const row = p.tensors[0];
+  const bytes = new Map([
+    [41, 18], // Q1_0
+    [143, 28], // PTQ1_0
+    [42, 36], // two Q2_0 blocks
+  ]).get(row?.type);
+  const rows = 160003584;
+  if (
+    h.arch !== 'qwen4exp' ||
+    h.splitCount !== 2 ||
+    h.splitNo !== 0 ||
+    p.splitCount !== 2 ||
+    p.splitNo !== 1 ||
+    h.splitTensors !== h.tensors.length + 1 ||
+    p.splitTensors !== h.splitTensors ||
+    p.tensors.length !== 1 ||
+    row.name !== 'per_layer_token_embd.weight' ||
+    row.shape.join() !== '128,' + rows ||
+    row.offset !== 0 ||
+    !bytes ||
+    table.size !== p.dataStart + rows * bytes ||
+    h.tensors.some((t) => t.name === row.name)
+  ) {
+    throw new Error('Expected Qwen4 GGUF and its Q1, PTQ1 or Q2 PLE shard');
+  }
+  // Match the Qwen4 chat and indexer options used by the browser demos.
+  for (const kv of h.kvs) {
+    const w = new Writer();
+    w.str(kv.key);
+    if (kv.key === 'tokenizer.chat_template') {
+      w.u32(T.STRING);
+      w.str(qwen4Template);
+    } else if (
+      kv.key === 'qwen4exp.attention.indexer.top_k' &&
+      topK !== undefined
+    ) {
+      w.u32(T.UINT32);
+      w.u32(qwen4IndexerTopK(2048, topK));
+    } else continue;
+    kv.raw = w.finish(1);
+  }
+  return { files: splitGgufData(main, h), ple: table.slice(p.dataStart) };
+}
+
 export async function prepareTarkhFiles(
   blobs: Blob[],
   draft?: Blob | string,
@@ -630,7 +681,7 @@ export async function prepareTarkhFiles(
         extra.length <= 1 && !(draft && extra.length),
         'expected one Qwen4 vision projector or DFlash-2 draft'
       );
-      check(table, 'Qwen4 requires qwen4_ple.tarkh');
+      check(table, 'Qwen4 requires qwen4_ple.tarkh or a TVQ3/TVQ4 PLE file');
       const file = draft ?? extra[0];
       check(file instanceof Blob, 'expected a local Qwen4 DFlash-2 GGUF');
       const { arch, tensors } = await readHeader(file);
@@ -1090,7 +1141,7 @@ export async function prepareTarkh(
   if (h.model_type === 'qwen4_moe') {
     check(
       !pack && ple,
-      'Qwen4 requires qwen4_ple.tarkh without a MiniCPM5 draft'
+      'Qwen4 requires qwen4_ple.tarkh or a TVQ3/TVQ4 PLE file without a MiniCPM5 draft'
     );
     const variant = qwen4Variant(h.recipe);
     const topK = qwen4IndexerTopK(cfg.text_config?.indexer_budget, indexerTopK);
@@ -1335,12 +1386,20 @@ async function qwen4Ple(
       sizes.every((x, i) => x > 0 && offsets[i] + x <= rows * 128),
     'PLE head ranges'
   );
+  const { code, shards } = h.recipe;
+  check(
+    shards === 128 && (code === 'tvq2' || code === 'tvq3' || code === 'tvq4'),
+    'PLE format'
+  );
+  const [, block, cb] = formats[code];
   const parts: BlobPart[] = [];
-  for (let i = 0; i < 128; i++) {
+  for (let i = 0; i < shards; i++) {
     const t = h.tensors[prefix + 'ngram_embedding.shard_' + i + '.weight'];
     check(
       t?.kind === 'tvq' &&
-        t.code === 'tvq2' &&
+        t.code === code &&
+        !t.sign_in &&
+        !t.perm_in &&
         t.shape.join() === rows + ',128' &&
         t.rot_in === 1 &&
         t.rot_out === 1 &&
@@ -1350,9 +1409,9 @@ async function qwen4Ple(
     );
     parts.push(
       new Float32Array([t.unit]),
-      read(t.codebook, 32),
+      read(t.codebook, cb),
       read(t.s_row, rows * 2),
-      read(t.packed, rows * 32)
+      read(t.packed, rows * (block / 2))
     );
   }
   return { blob: new Blob(parts), multipliers, offsets, sizes };

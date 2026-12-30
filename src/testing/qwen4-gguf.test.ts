@@ -1,0 +1,92 @@
+import { expect, test } from 'vitest';
+import { GgufType as T, Writer, readHeader } from '../gguf-split';
+import { prepareBlobs } from '../utils';
+import { qwen4Template } from '../tarkh';
+
+function shard(no: number, type: number, payload: number) {
+  const w = new Writer();
+  w.u32(0x46554747);
+  w.u32(3);
+  w.u64(1);
+  w.u64(no ? 3 : 6);
+  w.str('split.no');
+  w.u32(T.UINT16);
+  w.u16(no);
+  w.str('split.count');
+  w.u32(T.UINT16);
+  w.u16(2);
+  w.str('split.tensors.count');
+  w.u32(T.INT32);
+  w.i32(2);
+  if (!no) {
+    w.str('general.architecture');
+    w.u32(T.STRING);
+    w.str('qwen4exp');
+    w.str('tokenizer.chat_template');
+    w.u32(T.STRING);
+    w.str('old');
+    w.str('qwen4exp.attention.indexer.top_k');
+    w.u32(T.UINT32);
+    w.u32(2048);
+  }
+  w.str(no ? 'per_layer_token_embd.weight' : 'output.weight');
+  w.u32(2);
+  w.u64(128);
+  w.u64(no ? 160003584 : 1);
+  w.u32(type);
+  w.u64(0);
+  const header = new Blob([w.finish(32)]);
+  if (!no) return new Blob([header, new Uint8Array(payload).fill(7)]);
+  // Only header reads touch storage. Simulate the size of the PLE payload.
+  return {
+    size: header.size + payload,
+    slice(a: number, b?: number) {
+      if (a === header.size) return new Blob(['PLE']);
+      return header.slice(a, b);
+    },
+  } as Blob;
+}
+
+test.each([
+  [41, 18],
+  [143, 28],
+  [42, 36],
+])('Qwen4 GGUF mounts PLE type %i separately', async (type, bytes) => {
+  const main = shard(0, 0, 512);
+  const table = shard(1, type, 160003584 * bytes);
+  for (const files of [
+    [main, table],
+    [table, main],
+  ]) {
+    const prepared = await prepareBlobs(files, undefined, [], 4096);
+    expect(await prepared.ple?.text()).toBe('PLE');
+    expect(prepared.all.length).toBe(1);
+    const blob = prepared.llm[0].blob;
+    const h = await readHeader(blob);
+    expect(h.splitCount).toBe(1);
+    expect(h.splitTensors).toBe(1);
+    expect(h.tensors.map((t) => t.name)).toEqual(['output.weight']);
+    expect(blob.size - h.dataStart).toBe(512);
+    const kv = (key: string) => h.kvs.find((k) => k.key === key)!.raw;
+    expect(new TextDecoder().decode(kv('tokenizer.chat_template'))).toContain(
+      qwen4Template
+    );
+    expect([...kv('qwen4exp.attention.indexer.top_k').slice(-4)]).toEqual([
+      0, 16, 0, 0,
+    ]);
+  }
+  await expect(
+    prepareBlobs([main, shard(1, type, 160003584 * bytes - 1)])
+  ).rejects.toThrow('PLE shard');
+});
+
+test('rejects missing, duplicate and unsupported Qwen4 PLE shards', async () => {
+  const main = shard(0, 0, 512),
+    table = shard(1, 41, 160003584 * 18);
+  for (const file of [main, table])
+    await expect(prepareBlobs([file])).rejects.toThrow('both GGUF');
+  await expect(prepareBlobs([main, table, table])).rejects.toThrow('one Qwen4');
+  await expect(
+    prepareBlobs([main, shard(1, 99, 160003584 * 18)])
+  ).rejects.toThrow('PLE shard');
+});

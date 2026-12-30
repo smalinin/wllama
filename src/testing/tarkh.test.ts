@@ -211,6 +211,80 @@ test('uses the Qwen4 indexer budget unless overridden at load time', () => {
     expect(() => qwen4IndexerTopK(2048, k)).toThrow('tarkh_indexer_top_k');
 });
 
+test.each([
+  ['tvq2', 32, 32],
+  ['tvq3', 48, 128],
+  ['tvq4', 64, 16],
+] as const)(
+  'checks %s PLE spans and rejects mixed shards',
+  async (code, bytes, cb) => {
+    const prefix = 'model.language_model.layers.1.ple.ple_embedding.';
+    const rows = 1250028;
+    const span = (nbytes: number) => ({ offset: 0, nbytes });
+    const constant = (n: number) => ({
+      kind: 'exact',
+      dtype: 'I64',
+      shape: [n],
+      data: span(n * 8),
+    });
+    const shard = {
+      kind: 'tvq',
+      code,
+      shape: [rows, 128],
+      rot_in: 1,
+      rot_out: 1,
+      unit: 1,
+      packed: span(rows * bytes),
+      codebook: span(cb),
+      s_row: span(rows * 2),
+    };
+    const tensors: Record<string, unknown> = {
+      [prefix + 'layer_multipliers']: constant(3),
+      [prefix + 'ngram_heads_offsets']: constant(16),
+      [prefix + 'ngram_heads_vocab_sizes']: constant(16),
+    };
+    const name = (i: number) =>
+      prefix + 'ngram_embedding.shard_' + i + '.weight';
+    for (let i = 0; i < 128; i++) tensors[name(i)] = shard;
+    const load = () => {
+      const json = JSON.stringify({
+        format: 'tarkh',
+        version: 1,
+        model_type: 'qwen4_ple_table',
+        recipe: { code, shards: 128 },
+        tensors,
+      });
+      const header = new Blob([
+        'TARKH001',
+        new BigUint64Array([65520n]),
+        json.padEnd(65520),
+      ]);
+      // Model a large file with small slices. Only the constants need real data.
+      const file = {
+        size: header.size + rows * bytes,
+        slice(a: number, b: number) {
+          if (a < header.size) return header.slice(a, b);
+          return new Blob([
+            new BigInt64Array(Math.min(16, (b - a) / 8)).fill(1n),
+          ]);
+        },
+      } as Blob;
+      return prepareTarkhFiles([
+        file,
+        new Blob(['TARKH001', new BigUint64Array([65536n])]),
+      ]);
+    };
+    // A valid table lets the loader continue to the dummy main model.
+    await expect(load()).rejects.toThrow('header length');
+    tensors[name(127)] = { ...shard, code: code === 'tvq2' ? 'tvq3' : 'tvq2' };
+    await expect(load()).rejects.toThrow('PLE shard 127');
+    tensors[name(127)] = { ...shard, packed: span(rows * bytes - 1) };
+    await expect(load()).rejects.toThrow('PLE span');
+    tensors[name(127)] = { ...shard, codebook: span(cb + 1) };
+    await expect(load()).rejects.toThrow('PLE span');
+  }
+);
+
 test('requires a separate Qwen4 PLE and validates it in either file order', async () => {
   const model = (model_type: string) =>
     new Blob([
@@ -564,56 +638,58 @@ test('checks DSPK0001 before unpacking weights', async () => {
   await expect(dsparkWeights(mock())).rejects.toThrow('token map');
 });
 
-test('Qwen4 PLE reads packed rows in order and reuses duplicate offsets', async () => {
-  const heap = new Uint8Array(1024);
-  const worker = new Function(
-    'RUN_OPTIONS',
-    'postMessage',
-    'buffer',
-    'let onmessage;\n' +
-      LLAMA_CPP_WORKER_CODE +
-      '\nModule = { wasmMemory: { buffer } }; return { onmessage, read: _wllama_js_ple_read };'
-  );
-  for (const pleInRam of [false, true]) {
-    const { onmessage, read } = worker({ pleInRam }, () => {}, heap.buffer);
-    const start = pleInRam ? 127 * 256 : 2 ** 32;
-    const bytes = Uint8Array.from({ length: 256 }, (_, i) => i);
-    let slices = 0;
-    const blob = {
-      slice(a: number, b: number) {
-        slices++;
-        if (a < start) return new Blob([new Uint8Array(b - a)]);
-        return new Blob([bytes.slice(a - start, b - start)]);
-      },
-    };
-    await onmessage({
-      data: {
-        verb: 'fs.add',
-        callbackId: 1,
-        args: ['qwen4.ple', start + 256, blob],
-      },
-    });
-    const offsets = [
-      start + 4,
-      start + 64,
-      start + 6,
-      start + 64,
-      start + 4,
-      start + 64,
-    ];
-    new Float64Array(heap.buffer, 0, 6).set(offsets);
-    const reads = slices;
-    for (let i = 0; i < 2; i++) {
-      heap.fill(0, 64);
-      expect(await read('qwen4.ple', 0, 3, 64)).toBe(1);
-      expect([...heap.slice(64, 454)]).toEqual(
-        [4, 6, 4].flatMap((n) => [n, n + 1, ...bytes.slice(64, 192)])
-      );
-    }
-    expect(slices - reads).toBe(pleInRam ? 0 : 4);
-    if (!pleInRam) {
-      new Float64Array(heap.buffer, 0, 2).set([start + 10, start + 254]);
-      expect(await read('qwen4.ple', 0, 1, 64)).toBe(0);
+test.each([16, 26, 34, 128, 192, 256])(
+  'Qwen4 PLE reads %i-byte strips in order and reuses duplicate offsets',
+  async (stripSize) => {
+    const heap = new Uint8Array(1024);
+    const worker = new Function(
+      'RUN_OPTIONS',
+      'postMessage',
+      'buffer',
+      'let onmessage;\n' +
+        LLAMA_CPP_WORKER_CODE +
+        '\nModule = { wasmMemory: { buffer } }; return { onmessage, read: _wllama_js_ple_read };'
+    );
+    for (const pleInRam of [false, true]) {
+      const { onmessage, read } = worker({ pleInRam }, () => {}, heap.buffer);
+      const start = pleInRam ? 127 * 384 : 2 ** 32;
+      const bytes = Uint8Array.from({ length: 384 }, (_, i) => i);
+      let slices = 0;
+      const blob = {
+        slice(a: number, b: number) {
+          slices++;
+          if (a < start) return new Blob([new Uint8Array(b - a)]);
+          return new Blob([bytes.slice(a - start, b - start)]);
+        },
+      };
+      await onmessage({
+        data: {
+          verb: 'fs.add',
+          callbackId: 1,
+          args: ['qwen4.ple', start + 384, blob],
+        },
+      });
+      const contiguous = stripSize < 128;
+      const strip = (n: number) => (contiguous ? n + 2 : 64);
+      const offsets = [4, 6, 4].flatMap((n) => [start + n, start + strip(n)]);
+      new Float64Array(heap.buffer, 0, 6).set(offsets);
+      const reads = slices;
+      for (let i = 0; i < 2; i++) {
+        heap.fill(0, 64);
+        expect(await read('qwen4.ple', 0, 3, 64, stripSize)).toBe(1);
+        expect([...heap.slice(64, 64 + 3 * (stripSize + 2))]).toEqual(
+          [4, 6, 4].flatMap((n) => [
+            n,
+            n + 1,
+            ...bytes.slice(strip(n), strip(n) + stripSize),
+          ])
+        );
+      }
+      expect(slices - reads).toBe(pleInRam ? 0 : contiguous ? 2 : 4);
+      if (!pleInRam) {
+        new Float64Array(heap.buffer, 0, 2).set([start + 10, start + 382]);
+        expect(await read('qwen4.ple', 0, 1, 64, stripSize)).toBe(0);
+      }
     }
   }
-});
+);

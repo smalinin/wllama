@@ -288,7 +288,15 @@ const readFileBytes = async (name, offset, req_size) => {
 };
 
 // The scale offset uniquely identifies a PLE row in this file. Keep at most 4 MiB of packed data.
-const _wllama_js_ple_read = async (path, offsets, count, dst) => {
+const _wllama_js_ple_read = async (
+  path,
+  offsets,
+  count,
+  dst,
+  stripSize = 128
+) => {
+  const rowSize = stripSize + 2;
+  const maxRows = Math.floor((4 * 1024 * 1024) / rowSize);
   const file = fsFiles[_stripModelsPrefix(path)];
   const positions = new Float64Array(getHeapU8().buffer, offsets, 2 * count);
   if (file.shards) {
@@ -299,21 +307,28 @@ const _wllama_js_ple_read = async (path, offsets, count, dst) => {
       const strip = positions[i * 2 + 1] % stride;
       const shard = file.shards[Math.floor(scale / stride)];
       heap.set(shard.subarray(scale % stride, (scale % stride) + 2), dst);
-      heap.set(shard.subarray(strip, strip + 128), dst + 2);
-      dst += 130;
+      heap.set(shard.subarray(strip, strip + stripSize), dst + 2);
+      dst += rowSize;
     }
     return 1;
   }
   const cache = (file.pleRows ??= new Map());
   const readRow = async (scale, strip) => {
+    // GGUF keeps each row in one contiguous block.
+    if (strip === scale + 2) {
+      const row = await file.blob.slice(scale, scale + rowSize).arrayBuffer();
+      if (row.byteLength !== rowSize)
+        throw new Error('Truncated Qwen4 PLE row');
+      return new Uint8Array(row);
+    }
     const [s, b] = await Promise.all([
       file.blob.slice(scale, scale + 2).arrayBuffer(),
-      file.blob.slice(strip, strip + 128).arrayBuffer(),
+      file.blob.slice(strip, strip + stripSize).arrayBuffer(),
     ]);
-    if (s.byteLength !== 2 || b.byteLength !== 128) {
+    if (s.byteLength !== 2 || b.byteLength !== stripSize) {
       throw new Error('Truncated Qwen4 PLE row');
     }
-    const row = new Uint8Array(130);
+    const row = new Uint8Array(rowSize);
     row.set(new Uint8Array(s));
     row.set(new Uint8Array(b), 2);
     return row;
@@ -326,7 +341,7 @@ const _wllama_js_ple_read = async (path, offsets, count, dst) => {
         const scale = positions[i * 2];
         let row = cache.get(scale);
         if (!row) {
-          if (cache.size >= 32768) cache.clear();
+          if (cache.size >= maxRows) cache.clear();
           row = readRow(scale, positions[i * 2 + 1]);
           cache.set(scale, row);
         }

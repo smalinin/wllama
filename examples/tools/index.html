@@ -213,13 +213,13 @@
     <button id="btn_load_remote">Load remote model (Qwen3.5-0.8B)</button><br />
     <small>Downloads ~530MB from Hugging Face</small><br /><br />
 
-    Pick a GGUF, MiniCPM5 Tarkh, or Qwen4 Tarkh v2 or v2-M with qwen4_ple.tarkh and an optional DFlash-2 GGUF.<br />
+    Pick a GGUF, both shards of Qwen4 GSQ-RCO, MiniCPM5 Tarkh, or Qwen4 Tarkh v2 or v2-M with one TVQ2, TVQ3 or TVQ4 PLE file and an optional DFlash-2 GGUF.<br />
     <input type="file" id="btn_pick_files" accept=".gguf,.tarkh" multiple />
     <select id="device" aria-label="Local model device">
       <option value="999">WebGPU (automatic fallback)</option>
       <option value="0">WASM CPU</option>
     </select>
-    <label><input id="ple_ram" type="checkbox" checked /> Preload Qwen4 PLE in RAM (+5.1 GiB)</label>
+    <label><input id="ple_ram" type="checkbox" checked /> Preload Qwen4 PLE in RAM (GGUF +2.68 to 5.36 GiB, Tarkh +5.07 to 9.84 GiB)</label>
     <label for="indexer_top_k">Qwen4 indexer top-k</label>
     <select id="indexer_top_k">
       <option value="">From model</option>
@@ -673,7 +673,8 @@
         }
         try {
           const tarkh = files.filter((f) => /\.tarkh$/i.test(f.name));
-          const qwen4 = tarkh.length === 2;
+          const qwen4 = tarkh.length === 2 ||
+            files.some((f) => /^Qwen4-.*-GSQ-RCO-.*-0000[12]-of-00002\.gguf$/i.test(f.name));
           const gpu = Number(document.getElementById('device').value);
           const ple = document.getElementById('ple_ram');
           const indexer = document.getElementById('indexer_top_k');
@@ -681,7 +682,7 @@
             n_gpu_layers: gpu,
             tarkh_ple_in_ram: ple.checked,
             tarkh_indexer_top_k: Number(indexer.value) || undefined,
-            ...(tarkh.length > 0 && {
+            ...((qwen4 || tarkh.length > 0) && {
               n_ctx: qwen4 ? 4096 : 2048,
               n_batch: qwen4 && gpu ? 512 : 128,
               n_ubatch: qwen4 ? (gpu ? 512 : 64) : 128,

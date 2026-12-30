@@ -1,12 +1,40 @@
 # Tarkh in the browser
 
+## Qwen4-35B-A3B GSQ-RCO IQ2_S GGUF
+
+Select both GGUF shards from one variant in Basic, Tools or Multimodal. Either file order works.
+The loader splits the first file into virtual GGUF shards and reads the PLE tensor from the second file in the worker.
+It uses the GGUF headers to detect the format and the wllama Qwen4 template for chat and tools. Keep both original files.
+
+| PLE variant | GGML type | Bytes per row | Preloaded RAM |
+| --- | --- | ---: | ---: |
+| `PLE_Q1` | Q1_0 | 18 | 2.68 GiB |
+| `PLE_PTQ1_MSE` | PTQ1_0 | 28 | 4.17 GiB |
+| `PLE_Q2_MSE` | Q2_0 | 36 | 5.36 GiB |
+
+```js
+await wllama.loadModel([firstGguf, secondGguf], {
+  n_gpu_layers: 999,
+  n_threads: 6,
+  n_ctx: 4096,
+  n_batch: 512,
+  n_ubatch: 512,
+  tarkh_ple_in_ram: true,
+});
+```
+
+The WebGPU model buffer uses about 12.0 GiB for all three variants. Allow extra VRAM for the context and compute buffers.
+The PLE stays outside the WASM heap and GPU weight buffers. Set `tarkh_ple_in_ram: false` to read rows on demand.
+The indexer defaults to the GGUF value of 2048. Set `tarkh_indexer_top_k: 4096` to increase the budget.
+For CPU use `n_gpu_layers: 0` with cross-origin isolation and multiple threads for RPC workers.
+
 ## Qwen4-35B-A3B Tarkh v2 and v2-M
 
 In the [basic demo](../examples/basic/), select the device and KV cache format first.
 Select one checkpoint and the PLE table together, in either order. The loader reads the quantization recipe from the header.
 
 - Use `Qwen4-35B-A3B-Tarkh-v2.tarkh` or `Qwen4-35B-A3B-Tarkh-v2-M.tarkh` for the text model and tokenizer.
-- `qwen4_ple.tarkh` contains the required n-gram embedding table.
+- Select exactly one PLE file for the n-gram embedding table. Its precision is independent of the text model.
 
 Use the default build with JSPI. For WASM CPU, serve the page with cross-origin isolation
 and enable multiple threads. The loader distributes weights across RPC workers.
@@ -34,11 +62,29 @@ One sequence with 4096 cells uses the following cache storage, excluding recurre
 | Q4_0 | 22.5 MiB | 5.625 MiB |
 
 The Qwen4 loader defaults to one sequence and zero context checkpoints.
-By default, the worker preloads all 128 PLE shards for faster prefill (`tarkh_ple_in_ram: true`). This uses about 5.1 GiB of extra system RAM.
+By default, the worker preloads all 128 PLE shards for faster prefill (`tarkh_ple_in_ram: true`). See the extra system RAM per table below.
 To reduce memory use, set `tarkh_ple_in_ram: false` in `loadModel` or uncheck **Preload Qwen4 PLE in RAM** before selecting the files in Basic, Tools or Multimodal.
-In this mode, the worker reads rows in parallel and caches up to 32768 packed rows (about 4 MiB plus JS overhead).
+In this mode, the worker reads rows in parallel and caches up to 4 MiB of packed data plus JS overhead.
 In both modes, the table stays outside the WASM heap and GPU weight buffers.
 MFlashKV is disabled for both Qwen4 variants.
+
+### Qwen4 PLE files
+
+| Table | Format | Preloaded RAM |
+| --- | --- | ---: |
+| `qwen4_ple.tarkh` | TVQ2 | 5.07 GiB |
+| `qwen4_ple_tvq3.tarkh` | TVQ3 | 7.45 GiB |
+| `qwen4_ple_tvq4.tarkh` | TVQ4 | 9.84 GiB |
+
+To build TVQ3 and TVQ4 from the split `Qwen4-35B-A3B-BF16-*.gguf` files, use Python 3.9+ and g++ with OpenMP and `_Float16` on little-endian Linux.
+The converter reads `per_layer_token_embd.weight` and the PLE metadata from GGUF. It learns a codebook per format from 4096 rows, then fits an FP16 scale per row. It keeps existing files.
+
+```sh
+python3 scripts/convert-qwen4-ple.py /path/to/BF16-directory /path/to/output
+```
+
+Allow about 17.3 GiB of free disk space for both files. Use `--bits 3` or `--bits 4` to write only one table.
+Load the selected table with the main model in either order. The worker detects the format from the table header.
 
 ### Qwen4 attention indexer
 
