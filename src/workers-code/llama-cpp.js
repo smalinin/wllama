@@ -287,6 +287,29 @@ const readFileBytes = async (name, offset, req_size) => {
   return new Uint8Array(data);
 };
 
+// Keep each model's Q8_0 table in the worker. The loader reuses the wasm staging buffer.
+const gemma4Ple = new Map();
+const _wllama_js_gemma4_ple_store = (model, chunk, src, size) => {
+  if (!chunk) gemma4Ple.set(model, []);
+  const chunks = gemma4Ple.get(model);
+  const heap = getHeapU8();
+  if (chunks?.length !== chunk || src + size > heap.length) return 0;
+  try {
+    chunks.push(heap.slice(src, src + size));
+    return 1;
+  } catch {
+    gemma4Ple.delete(model);
+    return 0;
+  }
+};
+
+const _wllama_js_gemma4_ple_read = (model, chunk, offset, dst, size) => {
+  const bytes = gemma4Ple.get(model)?.[chunk];
+  if (!bytes || offset < 0 || offset + size > bytes.length) return 0;
+  getHeapU8().set(bytes.subarray(offset, offset + size), dst);
+  return 1;
+};
+
 // The scale offset uniquely identifies a PLE row in this file. Keep at most 4 MiB of packed data.
 const _wllama_js_ple_read = async (
   path,

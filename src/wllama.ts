@@ -53,6 +53,7 @@ import type {
   ChatCompletionParams,
   ChatCompletionResponse,
   ChatCompletionUserMessage,
+  ChatCompletionToolMessage,
   CreateEmbeddingResponse,
   EmbeddingContent,
   EmbeddingCreateParams,
@@ -358,6 +359,38 @@ export class WllamaRealtimeSession {
       _name: 'cncl_req',
       req_id: this.reqId,
     });
+  }
+}
+
+// Gemma4 renders function names without call IDs. Match results before the template drops the IDs.
+function orderGemma4ToolResults(messages: ChatCompletionParams['messages']) {
+  for (let i = 0; i < messages.length; i++) {
+    const assistant = messages[i];
+    if (assistant.role !== 'assistant') continue;
+    const calls = assistant.tool_calls;
+    if (!calls || calls.length < 2) continue;
+
+    const start = i + 1;
+    while (messages[i + 1]?.role === 'tool') i++;
+    if (i <= start) continue;
+
+    const positions = new Map(calls.map((call, index) => [call.id, index]));
+    if (positions.size !== calls.length || calls.some((call) => !call.id))
+      continue;
+
+    const ordered: ChatCompletionToolMessage[] = [];
+    for (let j = start; j <= i; j++) {
+      const result = messages[j];
+      if (result.role !== 'tool' || typeof result.content !== 'string') break;
+      const position = positions.get(result.tool_call_id);
+      if (position === undefined || ordered[position]) break;
+      ordered[position] = result;
+    }
+    // Leave the entire group alone if any result was ambiguous.
+    const matched = ordered.filter(Boolean);
+    if (matched.length === i - start + 1) {
+      for (let j = 0; j < matched.length; j++) messages[start + j] = matched[j];
+    }
   }
 }
 
@@ -1790,6 +1823,9 @@ export class Wllama {
         // no transform for non-typed content
         msgNew.push(m);
       }
+    }
+    if (this.metadata?.meta['general.architecture'] === 'gemma4') {
+      orderGemma4ToolResults(msgNew);
     }
     return {
       params: {

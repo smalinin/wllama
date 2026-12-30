@@ -133,6 +133,33 @@ ${needle}
             }
         }]=])
         tvq_replace("ggml_backend_buffer_get_size(buf.get()) / 1024.0" "(total ? total : ggml_backend_buffer_get_size(buf.get())) / 1024.0")
+    elseif(name STREQUAL "gemma4.cpp")
+        tvq_replace("#include \"llama-impl.h\"" [=[#include "llama-impl.h"
+#include "gemma4-ple.hpp"]=])
+        tvq_replace("load_arch_tensors(llama_model_loader &)" "load_arch_tensors(llama_model_loader & loader)")
+        tvq_replace([=[per_layer_tok_embd   = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),    {n_embd_per_layer * n_layer, n_vocab}, TENSOR_READ_LAZY);]=]
+            [=[const auto ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight");
+        const bool external = gemma4_ple::load(*this, loader, ple_name.str().c_str());
+        per_layer_tok_embd = create_tensor(ple_name, {n_embd_per_layer * n_layer, n_vocab}, external ? TENSOR_SKIP : TENSOR_READ_LAZY);]=])
+        tvq_replace("if (model.per_layer_tok_embd) {" "if (n_embd_per_layer > 0) {")
+        tvq_replace("ggml_tensor * ple = model.per_layer_tok_embd;" [=[if (external) return gemma4_ple::gather(model, *ubatch, external);
+        ggml_tensor * ple = model.per_layer_tok_embd;]=])
+        tvq_replace("return params.ubatch.token ? tokens" [=[if (external) {
+            return is_text == bool(params.ubatch.token) && external->ne[1] == (is_text ? params.ubatch.n_tokens : 1);
+        }
+        return params.ubatch.token ? tokens]=])
+        tvq_replace("ggml_tensor * token0 = nullptr;" [=[ggml_tensor * token0 = nullptr;
+    ggml_tensor * external = nullptr;
+    bool is_text = false;]=])
+        tvq_replace("auto inp = std::make_unique<llm_graph_input_gemma4_ple>(model);" [=[auto inp = std::make_unique<llm_graph_input_gemma4_ple>(model);
+    if (!model.per_layer_tok_embd) {
+        auto * rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_per_layer * n_layer, ubatch.token ? ubatch.n_tokens : 1);
+        ggml_set_input(rows);
+        inp->external = rows;
+        inp->is_text = ubatch.token != nullptr;
+        res->add_input(std::move(inp));
+        return rows;
+    }]=])
     elseif(name STREQUAL "qwen4exp.cpp")
         tvq_replace("#include <cstring>" [=[#include <cstring>
 #include "ple.hpp"
@@ -430,6 +457,7 @@ tvq_source(llama src/llama-graph.cpp)
 tvq_source(llama src/llama-model-loader.cpp)
 tvq_source(llama src/llama-model.cpp)
 tvq_source(llama src/llama-vocab.cpp)
+tvq_source(llama src/models/gemma4.cpp)
 tvq_source(llama src/models/qwen4exp.cpp)
 tvq_source(llama src/models/eagle3.cpp)
 tvq_source(llama src/llama-arch.cpp)

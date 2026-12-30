@@ -158,6 +158,14 @@ EM_ASYNC_JS(int, js_ple_read_impl, (const char *path_ptr, double offsets, int co
   return await _wllama_js_ple_read(UTF8ToString(Number(path_ptr)), offsets, count, dst, strip_size);
 });
 
+EM_JS(int, js_gemma4_ple_store, (double model, int chunk, double src, double size), {
+  return _wllama_js_gemma4_ple_store(model, chunk, src, size);
+});
+
+EM_JS(int, js_gemma4_ple_read, (double model, int chunk, double offset, double dst, double size), {
+  return _wllama_js_gemma4_ple_read(model, chunk, offset, dst, size);
+});
+
 // -1 if JS does not have this file
 EM_JS(double, js_file_size_impl, (const char *path_ptr), {
   return _wllama_js_file_size(UTF8ToString(Number(path_ptr)));
