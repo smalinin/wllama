@@ -748,10 +748,12 @@ struct wllama_context
   //////////////////////////////////////////
   //////////////////////////////////////////
 
-  // llama.cpp keeps the token embedding on the CPU for the input lookup, even if the output layer is on the GPU
-  // put it on the GPU instead, if the GPU can do the lookup: this saves its size in page memory
-  void keep_tok_embd_on_gpu(const std::vector<std::string> &model_paths)
+  void configure_gpu_model(glue_msg_load_req &req)
   {
+    const auto &model_paths = req.model_paths.arr;
+    const bool move_embedding = req.token_embd_on_gpu.is_null() || req.token_embd_on_gpu.value;
+    if (!move_embedding && params.n_ctx < 32768)
+      return;
     ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (!gpu)
       return;
@@ -761,11 +763,27 @@ struct wllama_context
       return;
     bool on_gpu = false;
     const int64_t i_arch = gguf_find_key(gguf, "general.architecture");
-    const ggml_tensor *tok_embd = ggml_get_tensor(meta, "token_embd.weight");
+    // Idle slots copy the full KV state into WASM. Partial checkpoints also copy the sliding window.
+    if (params.n_ctx >= 32768 && i_arch >= 0 && gguf_get_kv_type(gguf, i_arch) == GGUF_TYPE_STRING)
+    {
+      const std::string arch = gguf_get_val_str(gguf, i_arch);
+      if (arch == "inkling2_loop" || arch == "inkling2")
+      {
+        if (req.n_ctx_checkpoints.is_null())
+          params.n_ctx_checkpoints = 0;
+        if (req.cache_idle_slots.is_null() || !req.cache_idle_slots.value)
+        {
+          params.cache_idle_slots = false;
+          params.cache_ram_mib = 0;
+        }
+      }
+    }
+    // Keep the embedding on the GPU if the device can do the lookup.
+    const ggml_tensor *tok_embd = move_embedding ? ggml_get_tensor(meta, "token_embd.weight") : nullptr;
     // the metadata is in the first file, but token_embd can be in another file of a split model
     ggml_context *meta_split = nullptr;
     gguf_context *gguf_split = nullptr;
-    for (size_t i = 1; !tok_embd && i < model_paths.size(); i++)
+    for (size_t i = 1; move_embedding && !tok_embd && i < model_paths.size(); i++)
     {
       gguf_split = gguf_init_from_file(model_paths[i].c_str(), {/*.no_alloc =*/true, /*.ctx =*/&meta_split});
       if (!gguf_split)
@@ -1174,8 +1192,7 @@ struct wllama_context
       }
       else if (moe_cpu)
         params.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
-      if (!req.token_embd_on_gpu.not_null() || req.token_embd_on_gpu.value)
-        keep_tok_embd_on_gpu(model_paths);
+      configure_gpu_model(req);
       if (!params.tensor_buft_overrides.empty())
         params.tensor_buft_overrides.push_back({nullptr, nullptr});
       const int n_rpc_needed = req.rpc_mem_max.not_null() ? count_rpc_workers((size_t)req.rpc_mem_max.value * 1024) : 0;

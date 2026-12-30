@@ -71,6 +71,28 @@ ${needle}
     [WLLAMA_TVQ4]  = { .type_name = \"tvq4\",   .blck_size = 256, .type_size = 132, .is_quantized = true },")
     elseif(name MATCHES "^(llama-arch|dflash|llama-kv-cache-iswa)[.]cpp$")
         include("${CMAKE_CURRENT_LIST_DIR}/../neutrino/draft.cmake")
+    elseif(name STREQUAL "llama-kv-cache.cpp")
+        # A multi-buffer size can wrap to zero at 4 GiB in wasm32.
+        tvq_replace([=[ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");]=] [=[auto * tensors = ctx.get();
+        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+        uint64_t bytes = 0;
+        std::vector<ggml_backend_buffer_t> parts;
+        for (auto * t = ggml_get_first_tensor(tensors); t; t = ggml_get_next_tensor(tensors, t)) {
+            if (t->buffer && std::find(parts.begin(), parts.end(), t->buffer) == parts.end()) {
+                parts.push_back(t->buffer);
+                bytes += ggml_backend_buffer_get_size(t->buffer);
+            }
+        }]=])
+        tvq_replace([=[KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);]=]
+                    [=[KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), (bytes ? bytes : ggml_backend_buffer_get_size(buf))/1024.0/1024.0);]=])
+        tvq_replace("const size_t memory_size_k = size_k_bytes();" "const uint64_t memory_size_k = size_k_bytes();")
+    elseif(name STREQUAL "llama-context.cpp")
+        set(needle "void llama_context::sched_reserve() {")
+        tvq_replace("${needle}" "#include \"inkling-batch.hpp\"\n${needle}")
+        tvq_replace("const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);"
+                    "const uint32_t n_tokens = std::min(cparams.n_ctx, inkling_ubatch(model, cparams));")
+        tvq_replace("mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);"
+                    "mctx = memory->init_batch(*balloc, inkling_ubatch(model, cparams, memory.get(), n_tokens_all), embd_all);")
     elseif(name STREQUAL "llama-graph.cpp")
         tvq_replace("const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);" [=[bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
 
@@ -361,6 +383,8 @@ ${needle}")
         PROPERTIES INCLUDE_DIRECTORIES "${dir};${CMAKE_CURRENT_SOURCE_DIR}/cpp/tarkh;${CMAKE_CURRENT_SOURCE_DIR}/cpp/neutrino;${CMAKE_CURRENT_BINARY_DIR}")
 endfunction()
 
+tvq_source(llama src/llama-kv-cache.cpp)
+tvq_source(llama src/llama-context.cpp)
 tvq_source(llama src/llama-graph.cpp)
 tvq_source(llama src/llama-model-loader.cpp)
 tvq_source(llama src/llama-model.cpp)
