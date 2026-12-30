@@ -1375,7 +1375,38 @@ export const qwen4Template = String.raw`{%- set effort = reasoning_effort or ('h
   {{- 'If you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' }}
 {%- endif %}
 {{- '<|im_end|>\n' }}
-{%- for m in messages %}
+{#- Match text results to the preceding assistant calls. Keep ambiguous groups in input order. -#}
+{%- set ordered = [] %}
+{%- set group = namespace(calls=[], pending=[], seen=[], valid=true) %}
+{%- for m in messages + [none] %}
+  {%- if m is not none and m.role == 'tool' %}
+    {%- set match = namespace(position=-1) %}
+    {%- for call in group.calls %}
+      {%- if m.tool_call_id and m.tool_call_id == call.id %}
+        {%- if match.position != -1 %}{%- set group.valid = false %}{%- endif %}
+        {%- set match.position = loop.index0 %}
+      {%- endif %}
+    {%- endfor %}
+    {%- if match.position == -1 or match.position in group.seen or m.content is not string %}
+      {%- set group.valid = false %}
+    {%- endif %}
+    {%- set _ = group.seen.append(match.position) %}
+    {%- set _ = group.pending.append({'position': match.position, 'message': m}) %}
+  {%- else %}
+    {%- if group.valid and group.pending | length > 1 %}
+      {%- set group.pending = group.pending | sort(attribute='position') %}
+    {%- endif %}
+    {%- for entry in group.pending %}{%- set _ = ordered.append(entry.message) %}{%- endfor %}
+    {%- if m is not none %}
+      {%- set _ = ordered.append(m) %}
+      {%- set group.calls = (m.tool_calls or []) if m.role == 'assistant' else [] %}
+      {%- set group.pending = [] %}
+      {%- set group.seen = [] %}
+      {%- set group.valid = true %}
+    {%- endif %}
+  {%- endif %}
+{%- endfor %}
+{%- for m in ordered %}
   {{- '<|im_start|>' + ('system' if m.role == 'developer' else m.role) + '\n' }}
   {%- if m.role == 'assistant' %}
     {{- '<think>' + (m.reasoning_content or '') + '</think>' }}

@@ -11,6 +11,7 @@ import {
   mixedExperts,
   eagleWeights,
   prepareTarkhFiles,
+  qwen4Template,
   qwen4IndexerTopK,
   qwen4Variant,
   qwen4LayerFormats,
@@ -260,6 +261,80 @@ test('requires a separate Qwen4 PLE and validates it in either file order', asyn
     [ple, main],
   ])
     await expect(prepareTarkhFiles(files)).rejects.toThrow('layer_multipliers');
+});
+
+test('Qwen4 orders parallel tool results by call ID only when the IDs resolve', async () => {
+  const model = makeFakeModel({
+    nEmbd: 64,
+    nLayer: 2,
+    nHead: 4,
+    nFf: 128,
+    shardSize: 1048576,
+  });
+  const w = new Wllama(
+    { default: '/src/wasm/wllama.wasm' },
+    { suppressNativeLog: true }
+  );
+  try {
+    await w.loadModel(model, {
+      n_gpu_layers: 0,
+      n_threads: 2,
+      n_ctx: 1024,
+      chat_template: qwen4Template,
+    });
+    const calls = (ids: string[]): ChatCompletionAssistantMessage => ({
+      role: 'assistant',
+      content: null,
+      tool_calls: ids.map((id) => ({
+        type: 'function',
+        id,
+        function: { name: 'weather', arguments: JSON.stringify({ city: id }) },
+      })),
+    });
+    const replay = async (ids: string[], values = ['cold', 'hot', 'mild']) => {
+      const result = await w.createChatCompletion({
+        messages: [
+          { role: 'user', content: 'Weather?' },
+          calls(['x']),
+          { role: 'tool', tool_call_id: 'x', content: 'sunny' },
+          calls(['z', 'a', 'm']),
+          ...ids.map((tool_call_id, i) => ({
+            role: 'tool' as const,
+            tool_call_id,
+            content: values[i],
+          })),
+        ],
+        chat_template_kwargs: { enable_thinking: false },
+        temperature: 0,
+        max_tokens: 1,
+        cache_prompt: true,
+      });
+      return result.usage;
+    };
+    // Equal prompts reuse all but the last token. The IDs are not in the prompt.
+    const original = await replay(['z', 'a', 'm']);
+    const reversed = await replay(['m', 'a', 'z'], ['mild', 'hot', 'cold']);
+    expect(reversed.prompt_tokens_details?.cached_tokens).toBe(
+      original.prompt_tokens - 1
+    );
+    const changed = await replay(['m', 'z', 'a']);
+    expect(changed.prompt_tokens_details?.cached_tokens).toBeLessThan(
+      original.prompt_tokens - 1
+    );
+    await replay(['z', 'a', 'm']);
+    for (const ids of [
+      ['a', 'z', 'x'],
+      ['a', 'z', ''],
+      ['a', 'z', 'a'],
+    ]) {
+      const usage = await replay(ids);
+      expect(usage.prompt_tokens_details?.cached_tokens).toBe(
+        original.prompt_tokens - 1
+      );
+    }
+  } finally {
+    await w.exit();
+  }
 });
 
 test('MiniCPM5 replays reasoning before text and tool calls independently of enable_thinking', async () => {
