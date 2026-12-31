@@ -102,6 +102,8 @@ ${needle}
     elseif(name STREQUAL "llama-context.cpp")
         tvq_replace([=[#include "llama-context.h"]=] [=[#include "llama-context.h"
 #include "moe-cache.hpp"]=])
+        tvq_replace("} else if (llama_moe_cache::required(model)) {"
+                    "} else if (wllama_moe::required_from(model, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN4EXP ? model.hparams.n_layer() : 0)) {")
         set(needle "            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);")
         tvq_replace("${needle}" "            wllama_moe::max_batch = std::min(cparams.n_ubatch, 1024u);
 ${needle}

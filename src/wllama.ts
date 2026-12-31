@@ -859,7 +859,9 @@ export class Wllama {
         ? 1024
         : undefined;
     const canPinLayers =
-      allQwen4Layers && params.moe_experts_in_ram && !params.spec_type;
+      allQwen4Layers &&
+      params.moe_experts_in_ram &&
+      (!params.spec_type || params.spec_type === 'draft-mtp');
     // Smaller caches need more dynamic slots for prefill.
     const widePrefill =
       !!modelFiles.ple &&
@@ -877,7 +879,7 @@ export class Wllama {
       (resident > 0 && (!canPinLayers || resident >= cache))
     )
       throw new WllamaError(
-        'moe_resident_mib needs Qwen4 split GGUF, all layers on WebGPU, RAM experts, no draft and room for dynamic caching',
+        'moe_resident_mib needs Qwen4 split GGUF, all layers on WebGPU, RAM experts, no external draft and room for dynamic caching',
         'load_error'
       );
     if (params.moe_experts_in_ram) {

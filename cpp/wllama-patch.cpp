@@ -429,6 +429,10 @@ ggml_backend_buffer_type *wllama_moe_disk_buft(const std::vector<std::string> &m
     gguf_free(gguf);
   }
 
+  // Qwen4 MTP has no MoE cache. Leave its prediction block on the model device.
+  if (wllama_webgpu_mtp && s_moe_disk_weights.count("blk.40.nextn.eh_proj.weight"))
+    wllama_moe::resident = "40";
+
   // Each whole layer saves a round trip for routing IDs. Keep the smallest ones first.
   if (layers.size() == 40)
   {

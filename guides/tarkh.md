@@ -30,9 +30,26 @@ For CPU use `n_gpu_layers: 0` with cross-origin isolation and multiple threads f
 
 ### Optional built-in MTP
 
-All three IQ2_S variants include a prediction layer. To enable it, add `spec_type: 'draft-mtp'` and `spec_draft_n_max: 2` to the load options above. Use the same two GGUF files.
+All three IQ2_S variants include a prediction layer. Use both original shards.
+The [Qwen4 example](../examples/qwen4-config.mjs) selects the batch size, KV precision and expert cache budget for one WebGPU sequence.
+
+```js
+// From examples/basic, examples/tools or examples/multimodal
+import { qwen4Config } from '../qwen4-config.mjs';
+
+const options = qwen4Config(12, 128, true);
+await wllama.loadModel([firstGguf, secondGguf], options);
+```
+
+Pass the VRAM budget in GiB, the context length in units of 1024 tokens and an optional boolean for MTP (default `false`).
+Use 64, 128 or 256 for cards with at least 8 GiB. The 24 GiB profile also supports 512 and 1024.
+The helper uses the largest matching profile within the budget. It does not check free GPU memory. Leave room for other tabs and applications.
+The profiles were tested with short prompts at each configured context length. Filling the window can use more memory.
+
+With MTP enabled, the example sets `spec_type: 'draft-mtp'` and `spec_draft_n_max: 2` and reserves space for the prediction layer by reducing the expert cache or batch size where needed.
+The Qwen4 draft uses the same KV format when K and V are both `q8_0` or both `q4_0`.
+Its KV and indexer buffers add 85 MiB per 64K tokens for Q8_0 or 45 MiB for Q4_0, plus about 464 MiB of weights and additional working memory.
 WebGPU can verify up to four proposals plus the current token in one vector batch. Try four proposals for repetitive output such as structured records.
-At 4096 context tokens with Q8_0 keys and values, the extra WebGPU buffers total about 0.5 GiB.
 
 Compare `timings.predicted_per_second` and total request time on your prompts. The ratio `timings.draft_n_accepted / timings.draft_n` shows how often the target accepts a proposal.
 Speed depends on the prompt. Even at temperature zero, batch verification can change the text. Omit both options to disable MTP.
@@ -63,7 +80,7 @@ await wllama.loadModel([firstGguf, secondGguf], {
 - The log shows the fixed layer weights and dynamic cache size separately. Hits, misses and uploaded MiB cover only dynamic layers. A lookup counts each distinct expert once per layer per microbatch. The cache stays warm across requests even with `cache_prompt: false`.
 - GPU readbacks and uploads slow down both prefill and generation. Use full offload when it fits.
 
-With all layers on WebGPU, RAM experts and no draft, the loader can keep all routed experts of some layers on the GPU. It tries the smallest layers first and leaves room for large microbatches when possible. Each fixed layer avoids a GPU readback per microbatch.
+With all layers on WebGPU, RAM experts and no external draft, the loader can keep all routed experts of some layers on the GPU. It tries the smallest layers first and leaves room for large microbatches when possible. Each fixed layer avoids a GPU readback per microbatch. The built-in MTP layer stays on the GPU outside the target expert cache budget.
 `moe_resident_mib` sets the maximum for whole layers **inside** `moe_cache_mib`. Unused space goes to the dynamic cache. Set it to 0 for dynamic caching only.
 
 | Total expert budget | Default maximum for whole layers | Layers kept on GPU (IQ2_S PLE_Q1, microbatch 512) |

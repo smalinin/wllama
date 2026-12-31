@@ -5,6 +5,15 @@ tvq_replace("size_t host_bytes = 0;" "uint64_t host_bytes = 0;")
 tvq_replace("size_t buf_size = 0;" "uint64_t buf_size = 0;")
 tvq_replace("const size_t margin = 4ull*1024*1024*1024;" "const uint64_t margin = 4ull*1024*1024*1024;")
 tvq_replace("size_t bytes  = 0;" "uint64_t bytes  = 0;")
+# The MTP context shares the model but only reads the prediction layers.
+tvq_replace([=[bool llama_moe_cache::required(const llama_model & model) {
+    for (const auto & layer : model.layers) {]=] [=[bool llama_moe_cache::required(const llama_model & model) {
+    return wllama_moe::required_from(model, 0);
+}
+
+bool wllama_moe::required_from(const llama_model & model, uint32_t first) {
+    for (size_t il = first; il < model.layers.size(); ++il) {
+        const auto & layer = model.layers[il];]=])
 # For a large ubatch any expert can be selected. Reserve a layer per layout
 # before sharing the remaining space among the other layers of each layout.
 set(needle "        std::vector<size_t> n_tensors(devices.size(), 0);")

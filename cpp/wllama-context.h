@@ -36,6 +36,10 @@
 #include "wllama-patch.h"
 #include "tarkh/moe-cache.hpp"
 
+#ifdef __EMSCRIPTEN__
+extern "C" double js_file_size_impl(const char *);
+#endif
+
 #ifdef WLLAMA_TEST_BACKEND
 int main_test_backend_ops(int argc, char **argv);
 #else
@@ -1093,6 +1097,16 @@ struct wllama_context
     }
     const auto &spec_types = params.speculative.types;
     wllama_webgpu_mtp = std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != spec_types.end();
+#ifdef __EMSCRIPTEN__
+    // The Qwen4 prediction layer has its own full-length KV and indexer caches.
+    if (wllama_webgpu_mtp && !params.speculative.has_dft() && params.cache_type_k == params.cache_type_v &&
+        (params.cache_type_k == GGML_TYPE_Q8_0 || params.cache_type_k == GGML_TYPE_Q4_0) &&
+        js_file_size_impl("qwen4.ple") > 0)
+    {
+      params.speculative.draft.cache_type_k = params.cache_type_k;
+      params.speculative.draft.cache_type_v = params.cache_type_v;
+    }
+#endif
     if (req.spec_ngram_simple_size_n.not_null())
       params.speculative.ngram_simple.size_n = req.spec_ngram_simple_size_n.value;
     if (req.spec_ngram_simple_size_m.not_null())

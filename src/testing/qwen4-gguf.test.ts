@@ -1,4 +1,5 @@
 import { expect, test, vi } from 'vitest';
+import { qwen4Config } from '../../examples/qwen4-config.mjs';
 import { Wllama } from '../wllama';
 import { ProxyToWorker } from '../worker';
 import { GgufType as T, Writer, readHeader } from '../gguf-split';
@@ -93,6 +94,22 @@ test('rejects missing, duplicate and unsupported Qwen4 PLE shards', async () => 
   ).rejects.toThrow('PLE shard');
 });
 
+test('Qwen4 profiles reserve memory for the optional built-in draft', () => {
+  const standard = qwen4Config(12, 128);
+  expect(standard).toEqual(qwen4Config(12, 128, false));
+  expect(standard).not.toHaveProperty('spec_type');
+  const mtp = qwen4Config(12, 128, true);
+  expect(mtp).toMatchObject({
+    n_ctx: 131072,
+    moe_experts_in_ram: true,
+    spec_type: 'draft-mtp',
+    spec_draft_n_max: 2,
+  });
+  expect(mtp.moe_cache_mib).toBeLessThan(standard.moe_cache_mib);
+  expect(qwen4Config(24, 512, true)).not.toHaveProperty('moe_cache_mib');
+  expect(() => qwen4Config(12, 512, true)).toThrow(RangeError);
+});
+
 const nativeBatch = { n_batch: undefined, n_ubatch: undefined };
 const gpuBatch = { n_batch: 1024, n_ubatch: 1024 };
 const customBatch = { n_batch: 512, n_ubatch: 128 };
@@ -164,12 +181,17 @@ test('Qwen4 reserves whole expert layers inside the cache budget', async () => {
       { moe_resident_mib: 1.5 },
       { moe_experts_in_ram: false },
       { n_gpu_layers: 2 },
+      { spec_type: 'draft-simple' },
     ]) {
       await expect(w.loadModel(model, { ...opts, ...invalid })).rejects.toThrow(
         'moe_resident_mib'
       );
     }
     expect(init).not.toHaveBeenCalled();
+    await expect(
+      w.loadModel(model, { ...opts, spec_type: 'draft-mtp', n_ubatch: 512 })
+    ).rejects.toBe(stop);
+    expect(init.mock.calls.at(-1)?.slice(-3)).toEqual([true, 7168, true]);
     for (const [cache, requested, expected, n_ubatch, wide = false] of [
       [4096, undefined, 0],
       [4096, undefined, 2048, 512, true],
