@@ -1085,6 +1085,8 @@ struct wllama_context
       auto types = common_speculative_types_from_names(string_split<std::string>(req.spec_type.value, ','));
       params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
     }
+    const auto &spec_types = params.speculative.types;
+    wllama_webgpu_mtp = std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != spec_types.end();
     if (req.spec_ngram_simple_size_n.not_null())
       params.speculative.ngram_simple.size_n = req.spec_ngram_simple_size_n.value;
     if (req.spec_ngram_simple_size_m.not_null())

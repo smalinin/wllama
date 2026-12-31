@@ -28,6 +28,15 @@ The PLE stays outside the WASM heap and GPU weight buffers. Set `tarkh_ple_in_ra
 The indexer defaults to the GGUF value of 2048. Set `tarkh_indexer_top_k: 4096` to increase the budget.
 For CPU use `n_gpu_layers: 0` with cross-origin isolation and multiple threads for RPC workers.
 
+### Optional built-in MTP
+
+All three IQ2_S variants include a prediction layer. To enable it, add `spec_type: 'draft-mtp'` and `spec_draft_n_max: 2` to the load options above. Use the same two GGUF files.
+WebGPU can verify up to four proposals plus the current token in one vector batch. Try four proposals for repetitive output such as structured records.
+At 4096 context tokens with Q8_0 keys and values, the extra WebGPU buffers total about 0.5 GiB.
+
+Compare `timings.predicted_per_second` and total request time on your prompts. The ratio `timings.draft_n_accepted / timings.draft_n` shows how often the target accepts a proposal.
+Speed depends on the prompt. Even at temperature zero, batch verification can change the text. Omit both options to disable MTP.
+
 ## Qwen4-35B-A3B Tarkh v2 and v2-M
 
 In the [basic demo](../examples/basic/), select the device and KV cache format first.

@@ -282,8 +282,25 @@ ${needle}
         file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/iq-tables.hpp" CONTENT "${arrays}" @ONLY)
 
         set(backend "${source}")
+
+        # Dispatch one vector dot per token and expert. Top-k IDs can have a padded row stride.
+        set(vec "${dir}/wgsl-shaders/mul_mat_id_vec.wgsl")
+        file(READ "${vec}" source)
+        tvq_replace("    n_expert_used: u32," "    n_expert_used: u32,
+    n_tokens: u32,
+    stride_ids: u32,")
+        tvq_replace("output_groups * params.n_expert_used)" "output_groups * params.n_expert_used * params.n_tokens)")
+        tvq_replace("    let own_expert = ids[params.offset_ids + slot];" "    let token      = slot / params.n_expert_used;
+    let expert     = slot % params.n_expert_used;
+    let own_expert = ids[params.offset_ids + token * params.stride_ids + expert];")
+        tvq_replace("params.offset_src1 + (slot % params.b_ne1)" "params.offset_src1 + token * params.stride_12 + (expert % params.b_ne1)")
+        file(CONFIGURE OUTPUT "${vec}" CONTENT "${source}" @ONLY)
+
         file(READ "${lib}" source)
         tvq_replace("struct webgpu_pipeline {" "#include \"iq-grid.hpp\"\nstruct webgpu_pipeline {")
+        # Verify four draft tokens and the current token in one vector batch.
+        tvq_replace("#define GGML_WEBGPU_MUL_MAT_VEC_MAX_ROWS             4" [=[#include "wllama-patch.h"
+#define GGML_WEBGPU_MUL_MAT_VEC_MAX_ROWS (wllama_webgpu_mtp ? 5 : 4)]=])
         # MMVQ uses the same lane counts per block as the floating-point dot kernels.
         tvq_replace("if (!key.use_mmvq) {" "{")
         tvq_replace("case GGML_TYPE_Q6_K:
@@ -345,6 +362,19 @@ ${needle}")
         tvq_replace("${needle}" "    const auto & grid = main_decisions->grid;
     if (grid.buffer) main_entries.push_back(ggml_webgpu_make_bind_group_entry(5, grid.buffer, 0, grid.bytes));
 ${needle}")
+        set(needle "        param_n_expert_used,
+        (uint32_t) src1->ne[1],")
+        tvq_replace("${needle}" "        param_n_expert_used,
+        (uint32_t) dst->ne[2],
+        (uint32_t) (src2->nb[1] / ggml_type_size(src2->type)),
+        (uint32_t) src1->ne[1],")
+        tvq_replace("output_groups * param_n_expert_used;" "output_groups * param_n_expert_used * (uint32_t) dst->ne[2];")
+        tvq_replace("if (dst->ne[2] == 1) {
+        return ggml_webgpu_mul_mat_id_vec" "const bool qwen4_batch = wllama_webgpu_mtp && dst->ne[2] <= GGML_WEBGPU_MUL_MAT_VEC_MAX_ROWS &&
+        src0->ne[2] == 256 && dst->ne[1] == 8 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+        ((src0->ne[0] == 2048 && src0->ne[1] == 512) || (src0->ne[0] == 512 && src0->ne[1] == 2048));
+    if (dst->ne[2] == 1 || qwen4_batch) {
+        return ggml_webgpu_mul_mat_id_vec")
         # Both MUL_MAT_ID shaders already implement Q2_0. Enable them for F32 activations.
         tvq_replace([=[case GGML_TYPE_Q1_0:
                         case GGML_TYPE_Q4_0:]=] [=[case GGML_TYPE_Q1_0:
@@ -498,5 +528,6 @@ ${neu_trellis}${neu_scalar})wgsl\";
          static const char * tvq_rotate_src = R\"wgsl(${params}${rotate})wgsl\";
          static const char * tvq_prefill_src = R\"wgsl(${params}${prefill})wgsl\";
          static const char * tvq_matmul_src = R\"wgsl(${params}${matmul})wgsl\";" @ONLY)
+    target_include_directories(ggml-webgpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp")
     tvq_source(ggml-webgpu ggml/src/ggml-webgpu/ggml-webgpu.cpp)
 endif()
