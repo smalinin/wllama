@@ -264,9 +264,8 @@ test.sequential('can load again after the load action throws', async () => {
       wllama.loadModelFromUrl(TINY_MODEL, { kv_overrides: { foo: 'bad' } })
     ).rejects.toThrow('Invalid kv_override');
     expect(wllama.isModelLoaded()).toBe(false);
-    // 4096 MiB does not fit in the 32-bit size_t of wasm32
     await expect(
-      wllama.loadModelFromUrl(TINY_MODEL, { moe_cache_mib: 4096 })
+      wllama.loadModelFromUrl(TINY_MODEL, { moe_cache_mib: -1 })
     ).rejects.toThrow('Invalid moe_cache_mib');
     expect(wllama.isModelLoaded()).toBe(false);
     await wllama.loadModelFromUrl(TINY_MODEL);

@@ -208,7 +208,10 @@ export class ProxyToWorker {
     ggufFiles: { name: string; blob: Blob }[],
     rpc?: RpcInitOptions,
     ple?: Blob,
-    pleInRam = true
+    pleInRam = true,
+    moeInRam = false,
+    moeResidentMiB = 0,
+    widePrefill = false
   ): Promise<void> {
     let wasmModule: WebAssembly.Module;
     let moduleCode: string;
@@ -232,6 +235,9 @@ export class ProxyToWorker {
         'wllama.wasm': this.resources.wasmPath,
       },
       pleInRam: !!ple && pleInRam,
+      moeInRam,
+      moeResidentMiB,
+      widePrefill,
       nbThread: this.nbThread,
       compat: this.resources.compat,
     };

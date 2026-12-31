@@ -844,6 +844,66 @@ export class Wllama {
 
     // initialize the worker
     const workerResources = this.getWorkerResources();
+    const cache = params.moe_cache_mib ?? 0;
+    if (!Number.isInteger(cache) || cache < 0 || cache > 0x7fffffff)
+      throw new WllamaError('Invalid moe_cache_mib: ' + cache, 'load_error');
+    const allQwen4Layers =
+      modelFiles.ple &&
+      ((params.n_gpu_layers ?? 999) > 40 || params.n_gpu_layers === -1);
+    const defaultBatch =
+      allQwen4Layers &&
+      !params.moe_experts_in_ram &&
+      !params.moe_cpu &&
+      !params.moe_disk &&
+      isSupportWebGPU()
+        ? 1024
+        : undefined;
+    const canPinLayers =
+      allQwen4Layers && params.moe_experts_in_ram && !params.spec_type;
+    // Smaller caches need more dynamic slots for prefill.
+    const widePrefill =
+      !!modelFiles.ple &&
+      !!params.moe_experts_in_ram &&
+      cache >= 4096 &&
+      (params.n_ubatch ?? 0) > 32;
+    const autoResident =
+      canPinLayers && (widePrefill || cache >= 6144)
+        ? cache - (cache >= 8192 ? 1024 : 2048)
+        : 0;
+    const resident = params.moe_resident_mib ?? autoResident;
+    if (
+      !Number.isInteger(resident) ||
+      resident < 0 ||
+      (resident > 0 && (!canPinLayers || resident >= cache))
+    )
+      throw new WllamaError(
+        'moe_resident_mib needs Qwen4 split GGUF, all layers on WebGPU, RAM experts, no draft and room for dynamic caching',
+        'load_error'
+      );
+    if (params.moe_experts_in_ram) {
+      if (
+        !cache ||
+        params.n_gpu_layers === 0 ||
+        !isSupportWebGPU() ||
+        !canUseAsyncFileRead(workerResources.compat)
+      )
+        throw new WllamaError(
+          'moe_experts_in_ram requires WebGPU, async file reads and a positive moe_cache_mib',
+          'load_error'
+        );
+      if (params.moe_cpu || params.moe_disk || params.rpc_workers)
+        throw new WllamaError(
+          'moe_experts_in_ram cannot be combined with moe_cpu, moe_disk or RPC workers',
+          'load_error'
+        );
+      // Large microbatches favor prefill at the expense of decode cache hits.
+      params = {
+        ...params,
+        moe_disk: true,
+        rpc_workers: 0,
+        n_ubatch: params.n_ubatch ?? 32,
+      };
+    }
     if (params.n_gpu_layers === 0) {
       // skip WebGPU device initialization when the user asks for CPU-only
       workerResources.noWebGPU = true;
@@ -895,7 +955,10 @@ export class Wllama {
         modelFiles.all,
         rpc,
         qwenPle,
-        params.tarkh_ple_in_ram
+        params.ple_in_ram,
+        params.moe_experts_in_ram,
+        resident,
+        widePrefill
       );
 
       // run it
@@ -931,8 +994,8 @@ export class Wllama {
         model_paths: modelFiles.llm.map((f) => `models/${f.name}`),
         embeddings: params.embeddings,
         offload_kqv: params.offload_kqv,
-        n_batch: params.n_batch,
-        n_ubatch: params.n_ubatch,
+        n_batch: params.n_batch ?? defaultBatch,
+        n_ubatch: params.n_ubatch ?? defaultBatch,
         n_ctx_checkpoints: params.n_ctx_checkpoints,
         checkpoint_min_step: params.checkpoint_min_step,
         pooling_type: params.pooling_type as string,

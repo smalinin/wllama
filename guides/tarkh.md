@@ -17,14 +17,14 @@ await wllama.loadModel([firstGguf, secondGguf], {
   n_gpu_layers: 999,
   n_threads: 6,
   n_ctx: 4096,
-  n_batch: 512,
-  n_ubatch: 512,
-  tarkh_ple_in_ram: true,
+  ple_in_ram: true,
 });
 ```
 
+With all layers and experts on WebGPU, the three split GGUF variants default to `n_batch: 1024` and `n_ubatch: 1024`.
+Set both to 512 to reduce the compute buffer by about 160 MiB at a context size of 4096.
 The WebGPU model buffer uses about 12.0 GiB for all three variants. Allow extra VRAM for the context and compute buffers.
-The PLE stays outside the WASM heap and GPU weight buffers. Set `tarkh_ple_in_ram: false` to read rows on demand.
+The PLE stays outside the WASM heap and GPU weight buffers. Set `ple_in_ram: false` to read rows on demand.
 The indexer defaults to the GGUF value of 2048. Set `tarkh_indexer_top_k: 4096` to increase the budget.
 For CPU use `n_gpu_layers: 0` with cross-origin isolation and multiple threads for RPC workers.
 
@@ -36,6 +36,43 @@ At 4096 context tokens with Q8_0 keys and values, the extra WebGPU buffers total
 
 Compare `timings.predicted_per_second` and total request time on your prompts. The ratio `timings.draft_n_accepted / timings.draft_n` shows how often the target accepts a proposal.
 Speed depends on the prompt. Even at temperature zero, batch verification can change the text. Omit both options to disable MTP.
+
+### Cache routed experts in WebGPU
+
+To reduce VRAM use on the split IQ2_S GGUF models, keep the routed weights in worker RAM and upload missing experts to a WebGPU cache. The default still keeps all weights on the GPU with full offload.
+
+```js
+await wllama.loadModel([firstGguf, secondGguf], {
+  n_gpu_layers: 999,
+  n_ctx: 4096,
+  n_batch: 512,
+  n_ubatch: 512,
+  cache_type_k: 'q8_0',
+  cache_type_v: 'q8_0',
+  ple_in_ram: true,
+  moe_experts_in_ram: true,
+  moe_cache_mib: 4096,
+});
+```
+
+- The cache budget covers only routed experts. Allow another 2.62 GiB of VRAM for other model weights, plus KV, compute and browser buffers.
+- The worker holds up to 9.39 GiB of routed weights outside the WASM heap. Subtract the size of any whole layers kept on the GPU. Add the PLE size above when preloading it. Set `moe_disk: true` instead of `moe_experts_in_ram` to read misses from the files.
+- Use WebGPU with async file reads and a positive cache budget. Leave `moe_cpu` and RPC workers off.
+- With RAM experts, the default microbatch cap is 32 to favor generation. The example requests 512 for faster prefill. This can slow down generation. Large microbatches work when the cache fits all 256 experts of one layer for each active combination of weight types. Try `n_ubatch: 1024` for longer prompts if you have room for a larger compute buffer. A smaller cache or `moe_disk` limits the microbatch to at most 32 tokens.
+- Check `wllama.getLoadedContextInfo().n_ubatch` after loading. The runtime can reduce the requested value to fit the smallest group of experts. Changing the microbatch can change the generated text.
+- The log shows the fixed layer weights and dynamic cache size separately. Hits, misses and uploaded MiB cover only dynamic layers. A lookup counts each distinct expert once per layer per microbatch. The cache stays warm across requests even with `cache_prompt: false`.
+- GPU readbacks and uploads slow down both prefill and generation. Use full offload when it fits.
+
+With all layers on WebGPU, RAM experts and no draft, the loader can keep all routed experts of some layers on the GPU. It tries the smallest layers first and leaves room for large microbatches when possible. Each fixed layer avoids a GPU readback per microbatch.
+`moe_resident_mib` sets the maximum for whole layers **inside** `moe_cache_mib`. Unused space goes to the dynamic cache. Set it to 0 for dynamic caching only.
+
+| Total expert budget | Default maximum for whole layers | Layers kept on GPU (IQ2_S PLE_Q1, microbatch 512) |
+| ---: | ---: | ---: |
+| 4096 MiB | 2048 MiB | 8 |
+| 6144 MiB | 4096 MiB | 19 |
+| 8192 MiB | 7168 MiB | 31 |
+
+Without an explicit microbatch above 32, the loader keeps the previous placement policy. It starts keeping whole layers at 6144 MiB and favors the smallest layers. Set `n_ubatch: 32` to use this policy with the example above.
 
 ## Qwen4-35B-A3B Tarkh v2 and v2-M
 
@@ -81,8 +118,8 @@ When streaming, accumulate `delta.reasoning_content` separately from `delta.cont
 Changing the reasoning mode or tool definitions changes the beginning of the prompt and can require a full prefill.
 Check `usage.prompt_tokens_details.cached_tokens` to see how much of the prompt was reused.
 
-By default, the worker preloads all 128 PLE shards for faster prefill (`tarkh_ple_in_ram: true`). See the extra system RAM per table below.
-To reduce memory use, set `tarkh_ple_in_ram: false` in `loadModel` or uncheck **Preload Qwen4 PLE in RAM** before selecting the files in Basic, Tools or Multimodal.
+By default, the worker preloads all 128 PLE shards for faster prefill (`ple_in_ram: true`). See the extra system RAM per table below.
+To reduce memory use, set `ple_in_ram: false` in `loadModel` or uncheck **Preload Qwen4 PLE in RAM** before selecting the files in Basic, Tools or Multimodal.
 In this mode, the worker reads rows in parallel and caches up to 4 MiB of packed data plus JS overhead.
 In both modes, the table stays outside the WASM heap and GPU weight buffers.
 MFlashKV is disabled for both Qwen4 variants.

@@ -3,7 +3,7 @@ import { WEBGPU_BATCH_PATCH_CODE } from '../workers-code/generated';
 
 const arena = () => ({ label: 'ggml_webgpu_param_arena', size: 1024 });
 
-async function setup() {
+async function setup(widePrefill = false) {
   const write = vi.fn();
   const submit = vi.fn();
   const wait = vi.fn(async () => {});
@@ -28,8 +28,10 @@ async function setup() {
     'GPUAdapter',
     'GPUComputePipeline',
     'GPUBuffer',
+    'RUN_OPTIONS',
+    'navigator',
     WEBGPU_BATCH_PATCH_CODE
-  )(Adapter, Pipeline, Buffer);
+  )(Adapter, Pipeline, Buffer, { widePrefill }, { userAgent: 'Chrome/159' });
   const device = await new Adapter().requestDevice();
   return {
     device,
@@ -152,4 +154,20 @@ test('limits retained bind groups between readbacks', async () => {
   const second = pass();
   expect(second[4095]).toBe(first[4095]);
   expect(second[4096]).not.toBe(first[4096]);
+});
+
+test('Chrome splits RAM expert uploads after the first readback and keeps both offsets', async () => {
+  const { queue, write, readback } = await setup(true);
+  const buffer = { label: 'tensor_buf3', size: 200000 };
+  const data = new Uint8Array(180000);
+  queue.writeBuffer(buffer, 12, data, 8, 131072);
+  expect(write).toHaveBeenCalledTimes(1);
+  write.mockClear();
+  await readback.mapAsync();
+  queue.writeBuffer(buffer, 12, data, 8, 131072);
+  expect(write.mock.calls).toEqual([
+    [buffer, 12, data, 8, 49152],
+    [buffer, 49164, data, 49160, 49152],
+    [buffer, 98316, data, 98312, 32768],
+  ]);
 });

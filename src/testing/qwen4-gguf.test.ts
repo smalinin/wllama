@@ -93,11 +93,30 @@ test('rejects missing, duplicate and unsupported Qwen4 PLE shards', async () => 
   ).rejects.toThrow('PLE shard');
 });
 
+const nativeBatch = { n_batch: undefined, n_ubatch: undefined };
+const gpuBatch = { n_batch: 1024, n_ubatch: 1024 };
+const customBatch = { n_batch: 512, n_ubatch: 128 };
+
 test.each([
-  [undefined, 1],
-  [0, 0],
-  [2, 2],
-])('Qwen4 sets context checkpoints for option %s', async (option, expected) => {
+  [{ n_gpu_layers: 0 }, { ...nativeBatch, n_ctx_checkpoints: 1 }],
+  [{ n_gpu_layers: 0, n_ctx_checkpoints: 0 }, { n_ctx_checkpoints: 0 }],
+  [{ n_gpu_layers: 0, n_ctx_checkpoints: 2 }, { n_ctx_checkpoints: 2 }],
+  [{ n_gpu_layers: 999 }, gpuBatch],
+  [{ n_gpu_layers: -1 }, gpuBatch],
+  [{ n_gpu_layers: 2 }, nativeBatch],
+  [{ moe_cpu: true }, nativeBatch],
+  [{ moe_disk: true, moe_cache_mib: 4096 }, nativeBatch],
+  [
+    { moe_experts_in_ram: true, moe_cache_mib: 4096 },
+    { ...nativeBatch, n_ubatch: 32 },
+  ],
+  [
+    { moe_experts_in_ram: true, moe_cache_mib: 4096, n_ubatch: 1024 },
+    { n_ubatch: 1024 },
+  ],
+  [customBatch, customBatch],
+  [{ n_ubatch: 256 }, { n_batch: 1024, n_ubatch: 256 }],
+] as const)('Qwen4 load defaults with %j', async (options, expected) => {
   const w = new Wllama(
     { default: '/src/wasm/wllama.wasm' },
     { suppressNativeLog: true }
@@ -111,18 +130,70 @@ test.each([
   try {
     await expect(
       w.loadModel([shard(0, 0, 512), shard(1, 41, 160003584 * 18)], {
-        n_gpu_layers: 0,
         n_threads: 1,
-        tarkh_ple_in_ram: false,
-        ...(option !== undefined && { n_ctx_checkpoints: option }),
+        ple_in_ram: false,
+        ...options,
       })
     ).rejects.toBe(stop);
     expect(action).toHaveBeenCalledWith(
       'load',
-      expect.objectContaining({ n_ctx_checkpoints: expected })
+      expect.objectContaining(expected)
     );
   } finally {
     action.mockRestore();
+    await w.exit();
+  }
+});
+
+test('Qwen4 reserves whole expert layers inside the cache budget', async () => {
+  const w = new Wllama({ default: '/src/wasm/wllama.wasm' });
+  const model = [shard(0, 0, 512), shard(1, 41, 160003584 * 18)];
+  const opts = {
+    moe_experts_in_ram: true,
+    moe_cache_mib: 8192,
+    moe_resident_mib: 7168,
+  };
+  const stop = new Error('load intercepted');
+  const init = vi
+    .spyOn(ProxyToWorker.prototype, 'moduleInit')
+    .mockRejectedValue(stop);
+  try {
+    for (const invalid of [
+      { moe_resident_mib: 8192 },
+      { moe_resident_mib: -1 },
+      { moe_resident_mib: 1.5 },
+      { moe_experts_in_ram: false },
+      { n_gpu_layers: 2 },
+    ]) {
+      await expect(w.loadModel(model, { ...opts, ...invalid })).rejects.toThrow(
+        'moe_resident_mib'
+      );
+    }
+    expect(init).not.toHaveBeenCalled();
+    for (const [cache, requested, expected, n_ubatch, wide = false] of [
+      [4096, undefined, 0],
+      [4096, undefined, 2048, 512, true],
+      [8192, undefined, 7168, 1024, true],
+      [4096, 0, 0, 1024, true],
+      [3072, undefined, 0],
+      [4096, 0, 0],
+      [6144, undefined, 4096],
+      [8192, undefined, 7168],
+      [8192, 0, 0],
+      [4096, 2048, 2048],
+    ] as const) {
+      await expect(
+        w.loadModel(model, {
+          ...opts,
+          moe_cache_mib: cache,
+          n_ubatch,
+          moe_resident_mib: requested,
+        })
+      ).rejects.toBe(stop);
+      expect(init.mock.calls.at(-1)?.slice(-3)).toEqual([true, expected, wide]);
+    }
+  } finally {
+    init.mockRestore();
     await w.exit();
   }
 });

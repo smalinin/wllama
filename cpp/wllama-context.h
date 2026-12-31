@@ -34,6 +34,7 @@
 #include "glue.hpp"
 #include "wllama-video.h"
 #include "wllama-patch.h"
+#include "tarkh/moe-cache.hpp"
 
 #ifdef WLLAMA_TEST_BACKEND
 int main_test_backend_ops(int argc, char **argv);
@@ -573,6 +574,7 @@ struct realtime_session_live : realtime_session
 struct wllama_context
 {
   server_context ctx_server;
+  std::string moe_pattern;
   llama_context *ctx = nullptr;
   const llama_model *model = nullptr;
   const llama_vocab *vocab = nullptr;
@@ -939,11 +941,15 @@ struct wllama_context
       params.n_gpu_layers = req.n_gpu_layers.value;
     if (req.moe_cache_mib.not_null())
     {
-      // size_t is 32-bit on wasm32
       const int mib = req.moe_cache_mib.value;
-      if (mib < 0 || (uint64_t)mib * 1024 * 1024 > SIZE_MAX)
-        throw std::runtime_error("Invalid moe_cache_mib: " + std::to_string(mib) + ", expected 0 to 4095");
+      if (mib < 0)
+        throw std::runtime_error("Invalid moe_cache_mib: " + std::to_string(mib));
+#ifdef __EMSCRIPTEN__
+      // Keep MiB until the cache splits the budget among the banks.
+      params.moe_cache_size = mib;
+#else
       params.moe_cache_size = (size_t)mib * 1024 * 1024;
+#endif
     }
     if (req.model_alias.not_null())
       params.model_alias.insert(req.model_alias.value);
@@ -1174,8 +1180,6 @@ struct wllama_context
         throw std::runtime_error("moe_disk does not work with rpc workers");
       if (params.moe_cache_size == 0)
         throw std::runtime_error("moe_disk needs moe_cache_mib");
-      // the experts can only be read through the MoE cache, see docs/moe-cache.md of llama.cpp
-      params.n_ubatch = std::min(params.n_ubatch, 32);
     }
     if (n_rpc > 0)
     {
@@ -1189,8 +1193,21 @@ struct wllama_context
       if (moe_disk)
       {
         // weights only, the cache does not hold the biases (gpt-oss)
-        static const std::string pattern = std::string(LLM_FFN_EXPS_REGEX) + "\\.weight$";
-        params.tensor_buft_overrides.push_back({pattern.c_str(), wllama_moe_disk_buft(model_paths)});
+        auto *buft = wllama_moe_disk_buft(model_paths, params.n_ubatch > 32 ? params.moe_cache_size : 0);
+        // The cache can lower this limit after allocating the expert banks.
+        params.n_ubatch = std::min(params.n_ubatch, wllama_moe::in_ram ? 1024 : 32);
+        moe_pattern = std::string(LLM_FFN_EXPS_REGEX) + "\\.weight$";
+        if (!wllama_moe::resident.empty())
+        {
+          if (wllama_moe::resident_mib >= params.moe_cache_size)
+            throw std::runtime_error("No space left for the MoE cache");
+          params.moe_cache_size -= wllama_moe::resident_mib;
+          moe_pattern = "^blk\\.(?!(" + wllama_moe::resident + ")\\.)[0-9]+" + moe_pattern;
+          if (log_level <= GGML_LOG_LEVEL_INFO)
+            common_log_add(common_log_main(), GGML_LOG_LEVEL_INFO, "MoE resident experts = %u MiB, layers = %s\n",
+                           wllama_moe::resident_mib, wllama_moe::resident.c_str());
+        }
+        params.tensor_buft_overrides.push_back({moe_pattern.c_str(), buft});
       }
       else if (moe_cpu)
         params.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
@@ -1214,6 +1231,14 @@ struct wllama_context
       return res;
     }
 
+    if (moe_disk && wllama_moe::in_ram)
+    {
+      if (!wllama_moe::ram_bytes)
+        throw std::runtime_error("No routed expert weights found for moe_experts_in_ram");
+      if (log_level <= GGML_LOG_LEVEL_INFO)
+        common_log_add(common_log_main(), GGML_LOG_LEVEL_INFO, "MoE worker RAM = %.2f MiB\n", wllama_moe::ram_bytes / 1048576.0);
+    }
+    wllama_moe::totals = {};
     LOG_INF("%s", "Model loaded successfully\n");
 
     ctx = ctx_server.get_llama_context();
@@ -2101,6 +2126,14 @@ struct wllama_context
 
     if (!has_more)
     {
+      auto &stats = wllama_moe::totals;
+      if (stats.hits + stats.misses > 0)
+      {
+        if (log_level <= GGML_LOG_LEVEL_INFO)
+          common_log_add(common_log_main(), GGML_LOG_LEVEL_INFO, "MoE cache hits = %.0f, misses = %.0f, hit rate = %.2f%%, uploaded = %.2f MiB\n",
+                double(stats.hits), double(stats.misses), 100.0 * stats.hits / (stats.hits + stats.misses), stats.bytes / 1048576.0);
+        stats = {};
+      }
       readers.erase(it);
       decision_reqs.erase(req.req_id.value);
       embedding_reqs.erase(req.req_id.value);

@@ -47,7 +47,7 @@ function(tvq_source target path)
     }
 
 ${needle}")
-    elseif(target STREQUAL "ggml-base")
+    elseif(name STREQUAL "ggml.c")
         set(needle "static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {")
         tvq_replace("${needle}" "#include \"tvq.h\"
 #include \"neutrino.h\"
@@ -86,7 +86,29 @@ ${needle}
         tvq_replace([=[KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);]=]
                     [=[KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), (bytes ? bytes : ggml_backend_buffer_get_size(buf))/1024.0/1024.0);]=])
         tvq_replace("const size_t memory_size_k = size_k_bytes();" "const uint64_t memory_size_k = size_k_bytes();")
+    elseif(name STREQUAL "ggml-backend.cpp")
+        # A slot lookup maps the routing IDs first. This already waits for the previous split.
+        set(needle "    // wait for the split backend to finish using the input before overwriting it")
+        tvq_replace("${needle}" [=[    if (sched->callback_copy && !sched->events[split_backend_id][sched->cur_copy] &&
+        ggml_backend_sched_is_host_weight(input) && strncmp(input->name, "moe_cache.slot_map-", 19) == 0 &&
+        strcmp(ggml_backend_dev_name(ggml_backend_get_device(split_backend)), "WebGPU") == 0 &&
+        sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+        return false;
+    }
+
+    // wait for the split backend to finish using the input before overwriting it]=])
+    elseif(name STREQUAL "llama-moe-cache.cpp")
+        include("${CMAKE_CURRENT_LIST_DIR}/moe-cache.cmake")
     elseif(name STREQUAL "llama-context.cpp")
+        tvq_replace([=[#include "llama-context.h"]=] [=[#include "llama-context.h"
+#include "moe-cache.hpp"]=])
+        set(needle "            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);")
+        tvq_replace("${needle}" "            wllama_moe::max_batch = std::min(cparams.n_ubatch, 1024u);
+${needle}
+            if (llama_moe_cache::required(model) && cparams.n_ubatch > wllama_moe::max_batch) {
+                cparams.n_ubatch = wllama_moe::max_batch;
+                LLAMA_LOG_INFO(\"MoE cache limits n_ubatch to %u\\n\", cparams.n_ubatch);
+            }")
         set(needle "void llama_context::sched_reserve() {")
         tvq_replace("${needle}" "#include \"inkling-batch.hpp\"\n${needle}")
         tvq_replace("const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);"
@@ -234,7 +256,18 @@ ${needle}
         set(needle "|| t.first == \"<|flush|>\"")
         tvq_replace("${needle}" "|| (t.second == special_eos_id && t.first == \"<|content_model_end_sampling|>\")
                     ${needle}")
-    elseif(target STREQUAL "llama")
+    elseif(name STREQUAL "llama-model-loader.cpp")
+        # Only preload tensors used by this model. Skip the redundant read into the WASM heap.
+        tvq_replace([=[#include "llama-model-loader.h"]=] [=[#include "llama-model-loader.h"
+#include "moe-cache.hpp"]=])
+        tvq_replace("        if (from_mapping) {" [=[        if (!from_mapping && cur->buffer && strcmp(ggml_backend_buffer_name(cur->buffer), "MoEDisk") == 0) {
+            if (wllama_moe::in_ram) wllama_moe::preload(cur);
+            if (!check_tensors) {
+                size_done += n_size;
+                continue;
+            }
+        }
+        if (from_mapping) {]=])
         set(needle "const char * llama_ftype_name(llama_ftype ftype) {")
         tvq_replace("${needle}" "#include \"tvq.h\"
 #include \"neutrino.h\"
@@ -370,8 +403,10 @@ ${needle}")
         (uint32_t) src1->ne[1],")
         tvq_replace("output_groups * param_n_expert_used;" "output_groups * param_n_expert_used * (uint32_t) dst->ne[2];")
         tvq_replace("if (dst->ne[2] == 1) {
-        return ggml_webgpu_mul_mat_id_vec" "const bool qwen4_batch = wllama_webgpu_mtp && dst->ne[2] <= GGML_WEBGPU_MUL_MAT_VEC_MAX_ROWS &&
-        src0->ne[2] == 256 && dst->ne[1] == 8 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+        return ggml_webgpu_mul_mat_id_vec" "const bool cached = std::strncmp(src0->name, \"moe_cache.\", 10) == 0;
+    const bool qwen4_batch = ((cached && dst->ne[2] <= 32) ||
+        (wllama_webgpu_mtp && src0->ne[2] == 256 && dst->ne[2] <= GGML_WEBGPU_MUL_MAT_VEC_MAX_ROWS)) &&
+        dst->ne[1] == 8 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
         ((src0->ne[0] == 2048 && src0->ne[1] == 512) || (src0->ne[0] == 512 && src0->ne[1] == 2048));
     if (dst->ne[2] == 1 || qwen4_batch) {
         return ggml_webgpu_mul_mat_id_vec")
@@ -388,7 +423,12 @@ struct webgpu_context_struct {
     std::vector<uint8_t> staged_params;
     size_t neu_cursor = 0;
     std::vector<neutrino_group> neu_groups;]=])
-        tvq_replace([=[    uint32_t num_batched_kernels  = 0;]=] [=[    ctx->neu_cursor = 0;
+        tvq_replace([=[    uint32_t num_batched_kernels  = 0;]=] [=[    // The MoE cache splits a single graph at each slot lookup. Keep one binding sequence across these splits.
+    const auto * first = cgraph->n_nodes ? cgraph->nodes[0] : nullptr;
+    if (!first || first->op != GGML_OP_GET_ROWS || !first->src[0] || !strstr(first->src[0]->name, "#moe_cache.slot_map-")) {
+        if (ctx->neu_cursor < ctx->neu_groups.size()) ctx->neu_groups.resize(ctx->neu_cursor);
+        ctx->neu_cursor = 0;
+    }
     uint32_t num_batched_kernels  = 0;]=])
         tvq_replace([=[webgpu_ctx->global_ctx->command_submit_batch_size + WEBGPU_NUM_PARAM_SLOT_SAFETY_MARGIN]=] [=[std::max(neutrino_batch, webgpu_ctx->global_ctx->command_submit_batch_size) + WEBGPU_NUM_PARAM_SLOT_SAFETY_MARGIN]=])
         tvq_replace([=[if (num_batched_kernels >= ctx->global_ctx->command_submit_batch_size)]=] [=[if (num_batched_kernels >= ((ctx->neu_active || ctx->batch_params) ? neutrino_batch : ctx->global_ctx->command_submit_batch_size))]=])
@@ -408,8 +448,6 @@ struct webgpu_context_struct {
         if (slot) {
             *slot = {dispatch.pipeline.pipeline, dispatch.bind_group_entries, bind_groups.back(), param_offset};
         }]=])
-        tvq_replace([=[    if (contains_set_rows) {]=] [=[    if (ctx->neu_cursor < ctx->neu_groups.size()) ctx->neu_groups.resize(ctx->neu_cursor);
-    if (contains_set_rows) {]=])
         # Collect uniform slots in WASM so only one upload crosses into JS for each submit.
         set(needle "ctx->global_ctx->queue.WriteBuffer(ctx->param_arena.buffer, param_offsets[i], dispatches[i].params.data(),")
         tvq_replace("${needle}" "if (ctx->batch_params) {
@@ -448,7 +486,8 @@ ${needle}")
     }
     // Qwen4 GGUF uses standard quantized experts and bypasses packed_encode.
     if (node->op == GGML_OP_MUL_MAT_ID && ctx->batch_compute_passes &&
-        src0->ne[0] == 2048 && src0->ne[1] == 512 && src0->ne[2] == 256 && node->ne[1] == 8) {
+        src0->ne[0] == 2048 && src0->ne[1] == 512 && node->ne[1] == 8 &&
+        (src0->ne[2] == 256 || std::strncmp(src0->name, \"moe_cache.\", 10) == 0)) {
         ctx->batch_params = true;
     }
     // Inkling 2 Mini uses the same SiTU and expert reduction graph as Neutrino.
@@ -482,6 +521,7 @@ ${needle}")
 endfunction()
 
 tvq_source(llama src/llama-kv-cache.cpp)
+tvq_source(llama src/llama-moe-cache.cpp)
 tvq_source(llama src/llama-context.cpp)
 tvq_source(llama src/llama-graph.cpp)
 tvq_source(llama src/llama-model-loader.cpp)
@@ -494,6 +534,7 @@ tvq_source(llama src/llama-arch.cpp)
 tvq_source(llama src/llama-kv-cache-iswa.cpp)
 tvq_source(llama src/models/dflash.cpp)
 tvq_source(ggml-base ggml/src/ggml.c)
+tvq_source(ggml-base ggml/src/ggml-backend.cpp)
 tvq_source(ggml-base ggml/src/ggml-alloc.c)
 tvq_source(ggml-cpu ggml/src/ggml-cpu/ggml-cpu.c)
 if(TARGET ggml-webgpu)

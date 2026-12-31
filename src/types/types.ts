@@ -11,7 +11,7 @@ export interface LoadModelParams {
   // this saves its size in page memory; on a model with a separate output layer, it uses this size more GPU memory
   token_embd_on_gpu?: boolean;
   // Qwen4 GGUF and Tarkh: preload PLE in worker RAM (2.68-9.84 GiB). Default: true.
-  tarkh_ple_in_ram?: boolean;
+  ple_in_ram?: boolean;
   // Qwen4 GGUF and Tarkh: attention indexer token budget. Defaults to the model metadata.
   tarkh_indexer_top_k?: 2048 | 4096;
   // MoE models: keep the experts on the CPU, same as --cpu-moe of llama.cpp (default: false). Not used with rpc workers
@@ -19,9 +19,15 @@ export interface LoadModelParams {
   // MoE models: experimental, read the experts from the model files on demand, they are not kept in memory (default: false)
   // needs moe_cache_mib large enough for the experts of a ubatch; n_ubatch is capped to 32
   moe_disk?: boolean;
-  // MoE models: GPU cache in MiB for the experts on the CPU, same as --moe-cache-mib of llama.cpp (default: 0, disabled; max 4095)
+  // Keep routed experts in worker RAM outside the WASM heap. Requires WebGPU and a positive moe_cache_mib.
+  // Default microbatch cap is 32. Request n_ubatch 512 or 1024 for faster Qwen4 prefill with a 4+ GiB cache.
+  moe_experts_in_ram?: boolean;
+  // GPU cache in MiB for experts on the CPU, in worker RAM or on disk (default: 0, disabled)
   // the experts that a token uses are uploaded to the cache when they are not in it
   moe_cache_mib?: number;
+  // Split Qwen4 IQ2_S GGUF with RAM experts: reserve part of moe_cache_mib for whole layers.
+  // Auto from 6144 MiB, or 4096 MiB with n_ubatch > 32. Set to 0 to use all slots for dynamic caching.
+  moe_resident_mib?: number;
   // number of extra wasm instances (rpc workers) that hold a part of the model, each one has its own 4GB memory
   // by default, they are used only when the part of the model on the CPU does not fit in one instance; set 0 to disable
   // WebGPU keeps the layers of n_gpu_layers, the workers get the other layers

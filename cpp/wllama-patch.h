@@ -29,4 +29,4 @@ inline bool wllama_webgpu_mtp = false;
 
 // buffer type of the MoE experts read from the model files on demand (moe_disk), it holds no memory
 // the MoE cache reads the experts with ggml_backend_tensor_get
-ggml_backend_buffer_type *wllama_moe_disk_buft(const std::vector<std::string> &model_paths);
+ggml_backend_buffer_type *wllama_moe_disk_buft(const std::vector<std::string> &model_paths, size_t cache_mib);

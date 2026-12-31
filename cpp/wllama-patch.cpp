@@ -7,6 +7,7 @@
 #include <emscripten/emscripten.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +28,7 @@
 #include "mtmd.h"
 
 #include "wllama-patch.h"
+#include "tarkh/moe-cache.hpp"
 
 //
 // abort: print the stack trace
@@ -328,11 +330,28 @@ extern "C"
 // moe_disk: MoE experts read from the model files on demand
 //
 
+EM_JS(int, js_moe_resident_mib, (), {
+  return RUN_OPTIONS.moeResidentMiB || 0;
+});
+
+EM_JS(int, js_moe_in_ram, (), {
+  return RUN_OPTIONS.moeInRam ? 1 : 0;
+});
+
+EM_ASYNC_JS(int, js_moe_store, (const char *name, const char *path, double offset, double size), {
+  return await _wllama_js_moe_store(UTF8ToString(Number(name)), UTF8ToString(Number(path)), offset, size);
+});
+
+EM_JS(int, js_moe_read, (int id, double offset, double dst, double size), {
+  return _wllama_js_moe_read(id, offset, dst, size);
+});
+
 // data of a tensor in a model file
 struct moe_disk_weight
 {
   std::string path;
   size_t offs;
+  int ram_id = 0;
 };
 
 static std::map<std::string, moe_disk_weight> s_moe_disk_weights;
@@ -345,6 +364,12 @@ static void moe_disk_get_tensor(ggml_backend_buffer_t, const ggml_tensor *tensor
   auto it = s_moe_disk_weights.find(ggml_get_name(tensor));
   if (it == s_moe_disk_weights.end())
     GGML_ABORT("moe_disk: unknown tensor %s", ggml_get_name(tensor));
+  if (it->second.ram_id)
+  {
+    if (!js_moe_read(it->second.ram_id, offset, (uintptr_t)data, size))
+      GGML_ABORT("Invalid RAM expert range for %s", ggml_get_name(tensor));
+    return;
+  }
   size_t done = 0;
   while (done < size)
   {
@@ -355,17 +380,89 @@ static void moe_disk_get_tensor(ggml_backend_buffer_t, const ggml_tensor *tensor
   }
 }
 
-ggml_backend_buffer_type *wllama_moe_disk_buft(const std::vector<std::string> &model_paths)
+void wllama_moe::preload(const ggml_tensor *tensor)
+{
+  const char *name = ggml_get_name(tensor);
+  auto &weight = s_moe_disk_weights.at(name);
+  if (weight.ram_id)
+    return;
+  const size_t size = ggml_nbytes(tensor);
+  weight.ram_id = js_moe_store(name, weight.path.c_str(), weight.offs, size);
+  if (weight.ram_id <= 0)
+    throw std::runtime_error(std::string("Cannot preload MoE tensor ") + name);
+  ram_bytes += size;
+}
+
+ggml_backend_buffer_type *wllama_moe_disk_buft(const std::vector<std::string> &model_paths, size_t cache_mib)
 {
   s_moe_disk_weights.clear();
+  wllama_moe::in_ram = js_moe_in_ram();
+  wllama_moe::ram_bytes = 0;
+  wllama_moe::resident.clear();
+  wllama_moe::resident_mib = 0;
+  const uint64_t limit = uint64_t(js_moe_resident_mib()) * 1048576;
+  using layout = std::array<ggml_type, 3>;
+  std::map<int, layout> layouts;
+  std::map<int, uint64_t> layers;
   for (const auto &path : model_paths)
   {
     gguf_context *gguf = gguf_init_from_file(path.c_str(), {/*.no_alloc =*/true, /*.ctx =*/nullptr});
     if (!gguf)
       throw std::runtime_error("moe_disk: failed to read " + path);
     for (int64_t i = 0; i < gguf_get_n_tensors(gguf); i++)
-      s_moe_disk_weights[gguf_get_tensor_name(gguf, i)] = {path, gguf_get_data_offset(gguf) + gguf_get_tensor_offset(gguf, i)};
+    {
+      const char *name = gguf_get_tensor_name(gguf, i);
+      s_moe_disk_weights[name] = {path, gguf_get_data_offset(gguf) + gguf_get_tensor_offset(gguf, i)};
+      int il;
+      if (limit && sscanf(name, "blk.%d.", &il) == 1 && il >= 0 && il < 40)
+      {
+        const int part = strstr(name, ".ffn_up_exps.weight") ? 0 :
+                         strstr(name, ".ffn_gate_exps.weight") ? 1 :
+                         strstr(name, ".ffn_down_exps.weight") ? 2 : -1;
+        if (part >= 0)
+        {
+          layouts[il][part] = gguf_get_tensor_type(gguf, i);
+          layers[il] += gguf_get_tensor_size(gguf, i);
+        }
+      }
+    }
     gguf_free(gguf);
+  }
+
+  // Each whole layer saves a round trip for routing IDs. Keep the smallest ones first.
+  if (layers.size() == 40)
+  {
+    std::vector<std::pair<uint64_t, int>> order;
+    // Qwen4 has 256 experts per layer. Each active layout needs one bank
+    // of 256 slots plus the backend's extra slot for large microbatches.
+    std::map<layout, int> counts;
+    uint64_t reserve = 0;
+    const uint64_t budget = uint64_t(cache_mib) * 1048576;
+    for (const auto &[il, size] : layers)
+    {
+      order.emplace_back(size, il);
+      if (++counts[layouts.at(il)] == 1)
+        reserve += size + size / 256;
+    }
+    const bool wide = reserve <= budget;
+    std::sort(order.begin(), order.end());
+    uint64_t bytes = 0;
+    for (const auto &[size, il] : order)
+    {
+      if (bytes + size > limit || il == order.back().second)
+        break;
+      auto &count = counts.at(layouts.at(il));
+      const uint64_t release = count == 1 ? size + size / 256 : 0;
+      if (wide && bytes + size + reserve - release > budget)
+        continue;
+      reserve -= release;
+      --count;
+      bytes += size;
+      if (!wllama_moe::resident.empty())
+        wllama_moe::resident += "|";
+      wllama_moe::resident += std::to_string(il);
+    }
+    wllama_moe::resident_mib = (bytes + 1048575) / 1048576;
   }
 
   static ggml_backend_buffer_i buffer_iface = {
@@ -373,7 +470,7 @@ ggml_backend_buffer_type *wllama_moe_disk_buft(const std::vector<std::string> &m
       /* .get_base      = */ [](ggml_backend_buffer_t) { return (void *)MOE_DISK_BASE; },
       /* .init_tensor   = */ nullptr,
       /* .memset_tensor = */ [](ggml_backend_buffer_t, ggml_tensor *, uint8_t, size_t, size_t) {},
-      // the loader writes the data it read from the file, it is read again from the file when needed
+      // The loader skips this copy unless it checks the tensor data.
       /* .set_tensor    = */ [](ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t) {},
       /* .get_tensor    = */ moe_disk_get_tensor,
       /* .set_tensor_2d = */ nullptr,

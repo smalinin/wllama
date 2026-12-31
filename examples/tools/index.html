@@ -680,12 +680,14 @@
           const indexer = document.getElementById('indexer_top_k');
           await wllama.loadModel(files, {
             n_gpu_layers: gpu,
-            tarkh_ple_in_ram: ple.checked,
+            ple_in_ram: ple.checked,
             tarkh_indexer_top_k: Number(indexer.value) || undefined,
             ...((qwen4 || tarkh.length > 0) && {
               n_ctx: qwen4 ? 4096 : 2048,
-              n_batch: qwen4 && gpu ? 512 : 128,
-              n_ubatch: qwen4 ? (gpu ? 512 : 64) : 128,
+              ...((tarkh.length || !gpu) && {
+                n_batch: qwen4 && gpu ? 512 : 128,
+                n_ubatch: qwen4 ? (gpu ? 512 : 64) : 128,
+              }),
               default_template_kwargs: { enable_thinking: false },
             }),
           });

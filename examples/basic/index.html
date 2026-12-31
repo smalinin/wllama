@@ -137,15 +137,16 @@
         const loops = document.getElementById('dory_loops');
         const ple = document.getElementById('ple_ram');
         const indexer = document.getElementById('indexer_top_k');
-        const qwen4 = Array.from(files).filter((f) => /\.tarkh$/i.test(f.name)).length === 2 ||
+        const qwen4Tarkh = Array.from(files).filter((f) => /\.tarkh$/i.test(f.name)).length === 2;
+        const qwen4 = qwen4Tarkh ||
           Array.from(files).some((f) => /^Qwen4-.*-GSQ-RCO-.*-0000[12]-of-00002\.gguf$/i.test(f.name));
         const gpu = Number(device.value);
         const options = {
           n_gpu_layers: gpu,
-          tarkh_ple_in_ram: ple.checked,
+          ple_in_ram: ple.checked,
           tarkh_indexer_top_k: Number(indexer.value) || undefined,
           ...(qwen4 && indexer.value && { n_ctx: 4096 }),
-          ...(qwen4 && (gpu || indexer.value) && {
+          ...(qwen4 && (gpu ? qwen4Tarkh : indexer.value) && {
             n_batch: gpu ? 512 : 128,
             n_ubatch: gpu ? 512 : 64,
           }),

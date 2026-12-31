@@ -287,6 +287,42 @@ const readFileBytes = async (name, offset, req_size) => {
   return new Uint8Array(data);
 };
 
+// Index only routed expert weights. Keep the transferred blocks outside WASM.
+const moeWeights = [];
+const _wllama_js_moe_store = async (tensor, path, offset, size) => {
+  if (!/\.ffn_(up|down|gate|gate_up)_(ch)?exps\.weight$/.test(tensor)) return 0;
+  const name = _stripModelsPrefix(path);
+  if (!size || offset + size > fsFiles[name].size) return -1;
+  const blocks = [];
+  try {
+    for (let i = 0; i < size; i += READ_CHUNK) {
+      const n = Math.min(READ_CHUNK, size - i);
+      const bytes = await readFileBytes(name, offset + i, n);
+      if (bytes.length !== n) return -1;
+      blocks.push(bytes);
+    }
+    return moeWeights.push({ blocks, size });
+  } catch {
+    return -1;
+  }
+};
+
+const _wllama_js_moe_read = (id, offset, dst, size) => {
+  const weight = moeWeights[id - 1];
+  const heap = getHeapU8();
+  if (!weight || offset + size > weight.size || dst + size > heap.length) return 0;
+  while (size > 0) {
+    const bytes = weight.blocks[Math.floor(offset / READ_CHUNK)];
+    const start = offset % READ_CHUNK;
+    const n = Math.min(size, bytes.length - start);
+    heap.set(bytes.subarray(start, start + n), dst);
+    offset += n;
+    dst += n;
+    size -= n;
+  }
+  return 1;
+};
+
 // Keep each model's Q8_0 table in the worker. The loader reuses the wasm staging buffer.
 const gemma4Ple = new Map();
 const _wllama_js_gemma4_ple_store = (model, chunk, src, size) => {

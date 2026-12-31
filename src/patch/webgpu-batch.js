@@ -12,6 +12,10 @@
 
   function batchParameters(queue) {
     const { writeBuffer, submit, onSubmittedWorkDone } = queue;
+    const chunkExperts =
+      typeof RUN_OPTIONS !== 'undefined' &&
+      RUN_OPTIONS.widePrefill &&
+      /Chrome\//.test(navigator.userAgent);
     const shadows = new WeakMap();
     let arena,
       bytes,
@@ -29,8 +33,36 @@
     queue.writeBuffer = function (buffer, offset, data, start = 0, size) {
       if (buffer !== arena) {
         flush();
-        if (buffer.label !== arenaLabel)
+        if (buffer.label !== arenaLabel) {
+          // Chrome transfers large expert fills faster in small queue writes.
+          if (
+            chunkExperts &&
+            readback &&
+            buffer.label.startsWith('tensor_buf') &&
+            data instanceof Uint8Array &&
+            size >= 128 * 1024 &&
+            size <= 4 * 1024 * 1024 &&
+            size % 4 === 0 &&
+            start >= 0 &&
+            start + size <= data.length &&
+            offset >= 0 &&
+            offset + size <= buffer.size
+          ) {
+            const step = 48 * 1024;
+            for (let i = 0; i < size; i += step) {
+              writeBuffer.call(
+                queue,
+                buffer,
+                offset + i,
+                data,
+                start + i,
+                Math.min(step, size - i)
+              );
+            }
+            return;
+          }
           return writeBuffer.apply(this, arguments);
+        }
         arena = buffer;
         bytes = shadows.get(buffer);
         if (!bytes) {

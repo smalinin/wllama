@@ -17,7 +17,7 @@ const GGML_IQ2_S = 22;
 const GGML_Q2_0 = 42;
 
 export interface FakeModelParams {
-  q2Experts?: boolean;
+  q2ExpertCount?: number;
   nEmbd: number;
   nFf: number;
   nLayer: number;
@@ -199,7 +199,7 @@ export const makeFakeModel = (p: FakeModelParams): Blob[] => {
     type,
     size: tensorSize(ne, type),
   });
-  const { nEmbd, nFf } = p;
+  const { nEmbd, nFf, q2ExpertCount: nExp } = p;
   const tensors: FakeTensor[] = [
     t('token_embd.weight', [nEmbd, nVocab]),
     t('output_norm.weight', [nEmbd], GGML_F32),
@@ -214,12 +214,12 @@ export const makeFakeModel = (p: FakeModelParams): Blob[] => {
       t(`blk.${i}.attn_output.weight`, [nEmbd, nEmbd]),
       t(`blk.${i}.ffn_norm.weight`, [nEmbd], GGML_F32)
     );
-    if (p.q2Experts) {
+    if (nExp) {
       tensors.push(
-        t(`blk.${i}.ffn_gate_inp.weight`, [nEmbd, 8]),
-        t(`blk.${i}.ffn_gate_exps.weight`, [nEmbd, nFf, 8], GGML_IQ2_S),
-        t(`blk.${i}.ffn_up_exps.weight`, [nEmbd, nFf, 8], GGML_IQ1_S),
-        t(`blk.${i}.ffn_down_exps.weight`, [nFf, nEmbd, 8], GGML_Q2_0)
+        t(`blk.${i}.ffn_gate_inp.weight`, [nEmbd, nExp]),
+        t(`blk.${i}.ffn_gate_exps.weight`, [nEmbd, nFf, nExp], GGML_IQ2_S),
+        t(`blk.${i}.ffn_up_exps.weight`, [nEmbd, nFf, nExp], GGML_IQ1_S),
+        t(`blk.${i}.ffn_down_exps.weight`, [nFf, nEmbd, nExp], GGML_Q2_0)
       );
       continue;
     }
@@ -253,9 +253,9 @@ export const makeFakeModel = (p: FakeModelParams): Blob[] => {
     if (k === 0) {
       const u32 = (key: string, v: number) => () =>
         w.kv(key, T_U32, () => w.u32(v));
-      if (p.q2Experts)
+      if (nExp)
         kvs.push(
-          u32('llama.expert_count', 8),
+          u32('llama.expert_count', nExp),
           u32('llama.expert_used_count', 2)
         );
       kvs.push(

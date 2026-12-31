@@ -299,22 +299,26 @@
          defines.push_back("S_V=" + std::to_string(key.s_v) + "u");
          defines.push_back("WG_SIZE=" + std::to_string(key.s_v) + "u");
 
-@@ -2535,6 +2549,14 @@
+@@ -2535,6 +2549,18 @@
          key.use_subgroup_matrix = context.supports_subgroup_matrix;
          key.src_overlap         = src_overlap;
 
-+        // Dory2 projections. Small batches include the prefix before a chat checkpoint.
++        // Dory2 and Qwen4 projections, including the two PLE matrices.
++        const auto k = context.src0->ne[0], m = context.src0->ne[1];
++        const bool qwen4 = (k == 2048 && (m == 512 || m == 8192 || m == 12288)) ||
++                           ((k == 512 || k == 4096) && m == 2048) ||
++                           (k == 8192 && m == 260) || (k == 256 && m == 8192);
 +        const bool k_quant = key.src0_type >= GGML_TYPE_Q2_K && key.src0_type <= GGML_TYPE_Q6_K;
 +        if (!key.use_subgroup_matrix && !src_overlap && context.vendor == "nvidia" && context.max_wg_size >= 256 &&
-+            (k_quant || key.src0_type == GGML_TYPE_Q8_0) && key.src1_type == GGML_TYPE_F32 &&
-+            (context.src0->ne[0] == 3072 || context.src0->ne[1] == 3072)) {
++            key.src1_type == GGML_TYPE_F32 && (qwen4 || k == 3072 || m == 3072) &&
++            (k_quant || key.src0_type == GGML_TYPE_Q8_0 || (qwen4 && key.src0_type == GGML_TYPE_IQ4_XS))) {
 +            key.prefill_tile = context.dst->ne[1] <= 16 ? 1 : 4;
 +        }
 +
          auto it = mul_mat_fast_pipelines.find(key);
          if (it != mul_mat_fast_pipelines.end()) {
              return it->second;
-@@ -2637,9 +2659,18 @@
+@@ -2637,9 +2663,18 @@
              tile_k = is_quant ? WEBGPU_MUL_MAT_REG_TILE_K_QUANT : WEBGPU_MUL_MAT_REG_TILE_K_FLOAT;
          }
 
@@ -335,7 +339,7 @@
 
          // Subgroup matrix specifics
          if (key.use_subgroup_matrix) {
-@@ -2666,8 +2697,8 @@
+@@ -2666,8 +2701,8 @@
          }
 
          if (!key.use_subgroup_matrix) {
@@ -346,7 +350,7 @@
              defines.push_back("TILE_K=" + std::to_string(tile_k) + "u");
          }
 
-@@ -2675,8 +2706,8 @@
+@@ -2675,8 +2710,8 @@
 
          auto decisions                 = std::make_shared<ggml_webgpu_mul_mat_shader_decisions>();
          decisions->tile_k              = tile_k;
@@ -357,7 +361,7 @@
          decisions->use_subgroup_matrix = key.use_subgroup_matrix;
          if (key.use_subgroup_matrix) {
              decisions->subgroup_m        = WEBGPU_MUL_MAT_SUBGROUP_M;
-@@ -2685,9 +2716,9 @@
+@@ -2685,9 +2720,9 @@
              decisions->subgroup_matrix_n = WEBGPU_MUL_MAT_SUBGROUP_MATRIX_N;
              decisions->wg_size           = context.max_subgroup_size;
          } else {
@@ -370,6 +374,29 @@
              decisions->mul_mat_wg_size = WEBGPU_MUL_MAT_WG_SIZE;
          }
 
+@@ -2820,6 +2855,22 @@
+
+         // VEC/SCALAR controls
+         defines.push_back(key.vectorized ? "VEC" : "SCALAR");
++
++        // Qwen4 IQ experts share the padded 32-wide layout used by dense projections.
++        if (context.vendor == "nvidia" && key.n_experts == 256 && key.src1_type == GGML_TYPE_F32) {
++            switch (key.src0_type) {
++                case GGML_TYPE_IQ1_S:
++                case GGML_TYPE_IQ1_M:
++                case GGML_TYPE_IQ2_XXS:
++                case GGML_TYPE_IQ2_XS:
++                case GGML_TYPE_IQ2_S:
++                case GGML_TYPE_IQ3_XXS:
++                case GGML_TYPE_IQ3_S:
++                    defines.push_back("PAD_QUANT_TILE");
++                    break;
++                default: break;
++            }
++        }
+
+         // mul_mat_id is register-tile only.
+         const uint32_t tile_k =
 --- a/ggml/src/ggml-webgpu/ggml-webgpu.cpp
 +++ b/ggml/src/ggml-webgpu/ggml-webgpu.cpp
 @@ -1596,7 +1596,7 @@
@@ -390,7 +417,16 @@
 
          (uint32_t) (src0->nb[1] / ggml_type_size(src0->type)),
          (uint32_t) (src0->nb[2] / ggml_type_size(src0->type)),
-@@ -3777,12 +3777,12 @@
+@@ -2110,6 +2110,8 @@
+     shader_lib_ctx.src2                           = src2;
+     shader_lib_ctx.dst                            = dst;
+     shader_lib_ctx.max_wg_size = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
++
++    shader_lib_ctx.vendor = ctx->global_ctx->vendor;
+
+     // Get or create pipeline
+     webgpu_pipeline gather_pipeline;
+@@ -3777,12 +3779,12 @@
      const int64_t       H         = src_v->ne[1];
      const int64_t       n_tokens  = src_v->ne[2];
      const int64_t       n_seqs    = src_v->ne[3];
@@ -405,7 +441,7 @@
 
      // snapshot cpy is the first real node after the gdn (skip views/no-ops)
      const ggml_tensor * cpy     = nullptr;
-@@ -5524,8 +5524,10 @@
+@@ -5524,8 +5526,10 @@
                  supports_op = op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
                                src2->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
                                op->src[4]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_F32 &&
@@ -1155,6 +1191,16 @@
      shmem[idx] = val.x;
      shmem[idx + 1] = val.y;
      shmem[idx + 2] = val.z;
+@@ -653,7 +663,8 @@
+ const BLOCK_SIZE = 256u;
+ const NQ = 16u;
+
+-fn store_shmem_iquants(val: vec4<f16>, idx: u32) {
++fn store_shmem_iquants(val: vec4<f16>, offset: u32) {
++    let idx = tile_index(offset);
+     shmem[idx] = val.x;
+     shmem[idx + 1] = val.y;
+     shmem[idx + 2] = val.z;
 --- a/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
 +++ b/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
 @@ -63,7 +63,11 @@
@@ -1195,3 +1241,73 @@
                  for (var tm = 0u; tm < TILE_M; tm++) {
                        acc[tm][tn] += f32(src0_tile[tm]) * f32(src1_val);
                  }
+--- a/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_id.wgsl
++++ b/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_id.wgsl
+@@ -55,7 +55,11 @@
+ const TILE_SRC0_SHMEM = TILE_K * WORKGROUP_SIZE_M * TILE_M;
+ const TILE_SRC1_SHMEM = TILE_K * WORKGROUP_SIZE_N * TILE_N;
+
++#ifdef PAD_QUANT_TILE
++var<workgroup> shmem: array<SHMEM_ELEM_TYPE, (TILE_SRC0_SHMEM + TILE_SRC1_SHMEM) / 32u * 34u>;
++#else
+ var<workgroup> shmem: array<SHMEM_ELEM_TYPE, TILE_SRC0_SHMEM + TILE_SRC1_SHMEM>;
++#endif
+ var<workgroup> gathered_expert_used: array<u32, TILE_N * WORKGROUP_SIZE_N>;
+ var<workgroup> gathered_tokens: array<u32, TILE_N * WORKGROUP_SIZE_N>;
+
+@@ -137,19 +141,23 @@
+         workgroupBarrier();
+
+         if (is_valid) {
++#ifdef PAD_QUANT_TILE
++            let k_end = TILE_K;
++#else
+             let k_end = min(TILE_K, params.k - k_outer);
++#endif
+
+             for (var k_inner = 0u; k_inner < k_end; k_inner++) {
+                 var src0_tile: array<SHMEM_ELEM_TYPE, TILE_M>;
+                 for (var tm = 0u; tm < TILE_M; tm++) {
+                     let src0_m = local_m * TILE_M + tm;
+                     let src0_idx = k_inner + src0_m * TILE_K;
+-                    src0_tile[tm] = shmem[src0_idx];
++                    src0_tile[tm] = shmem[tile_index(src0_idx)];
+                 }
+                 for (var tn = 0u; tn < TILE_N; tn++) {
+                     let src1_n = local_n * TILE_N + tn;
+                     let src1_idx = src1_n * TILE_K + k_inner;
+-                    let src1_val = shmem[TILE_SRC0_SHMEM + src1_idx];
++                    let src1_val = shmem[tile_index(TILE_SRC0_SHMEM + src1_idx)];
+                     for (var tm = 0u; tm < TILE_M; tm++) {
+                         acc[tn][tm] += f32(src0_tile[tm]) * f32(src1_val);
+                     }
+--- a/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_id_gather.wgsl
++++ b/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_id_gather.wgsl
+@@ -22,6 +22,7 @@
+ @group(0) @binding(4) var<uniform> params: MulMatIdGatherParams;
+
+ // per expert: the slot count, replaced by the first slot of the expert in ids_slot_pos by the prefix sum, then advanced as its write cursor
++var<workgroup> valid_slots: u32;
+ var<workgroup> ids_count: array<atomic<u32>, N_EXPERT>;
+
+ // launched as a single workgroup, where the threads process the elements of ids in parallel with atomics
+@@ -70,6 +71,7 @@
+         }
+
+         ids_tiles[0] = tile;
++        valid_slots = base;
+     }
+
+     workgroupBarrier();
+@@ -85,6 +87,11 @@
+         }
+     }
+
++    // A fully routed batch needs no second scan for skipped rows.
++    if (valid_slots == ids_slots_num) {
++        return;
++    }
++
+     // the matmul writes only the rows that an expert owns, so zero the rows of the skipped slots
+     for (var i: u32 = 0; i < ids_slots_num; i += 1) {
+         let row = i / params.n_expert_used;
