@@ -738,7 +738,7 @@ export class Wllama {
       const { files, spec, ple } = await prepareTarkhFiles(
         blobs,
         params.spec_draft_model,
-        params.tarkh_indexer_top_k
+        params.indexer_top_k
       );
       modelFiles = await prepareBlobs(
         files,
@@ -746,12 +746,12 @@ export class Wllama {
           ? params.spec_draft_model
           : undefined,
         loraBlobs,
-        params.tarkh_indexer_top_k
+        params.indexer_top_k
       );
       qwenPle = ple ?? modelFiles.ple;
       if (qwenPle) {
         if (
-          params.tarkh_indexer_top_k !== undefined &&
+          params.indexer_top_k !== undefined &&
           params.kv_overrides?.['qwen4exp.attention.indexer.top_k'] !==
             undefined
         ) {

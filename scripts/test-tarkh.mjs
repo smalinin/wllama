@@ -105,7 +105,7 @@ try {
             spec_draft_model: sidecar,
             ...(k ? { spec_draft_n_max: k } : {}),
             ...(kv ? { cache_type_k: kv, cache_type_v: kv } : {}),
-            ...(topK && { tarkh_indexer_top_k: Number(topK) }),
+            ...(topK && { indexer_top_k: Number(topK) }),
             n_ctx: longContext && topK ? 8192 : kv ? 4096 : 512,
             n_batch: 32,
             n_ubatch: 32,

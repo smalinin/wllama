@@ -144,7 +144,7 @@
         const options = {
           n_gpu_layers: gpu,
           ple_in_ram: ple.checked,
-          tarkh_indexer_top_k: Number(indexer.value) || undefined,
+          indexer_top_k: Number(indexer.value) || undefined,
           ...(qwen4 && indexer.value && { n_ctx: 4096 }),
           ...(qwen4 && (gpu ? qwen4Tarkh : indexer.value) && {
             n_batch: gpu ? 512 : 128,

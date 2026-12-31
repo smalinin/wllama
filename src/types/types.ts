@@ -13,7 +13,7 @@ export interface LoadModelParams {
   // Qwen4 GGUF and Tarkh: preload PLE in worker RAM (2.68-9.84 GiB). Default: true.
   ple_in_ram?: boolean;
   // Qwen4 GGUF and Tarkh: attention indexer token budget. Defaults to the model metadata.
-  tarkh_indexer_top_k?: 2048 | 4096;
+  indexer_top_k?: 2048 | 4096;
   // MoE models: keep the experts on the CPU, same as --cpu-moe of llama.cpp (default: false). Not used with rpc workers
   moe_cpu?: boolean;
   // MoE models: experimental, read the experts from the model files on demand, they are not kept in memory (default: false)

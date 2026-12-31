@@ -25,7 +25,7 @@ With all layers and experts on WebGPU, the three split GGUF variants default to 
 Set both to 512 to reduce the compute buffer by about 160 MiB at a context size of 4096.
 The WebGPU model buffer uses about 12.0 GiB for all three variants. Allow extra VRAM for the context and compute buffers.
 The PLE stays outside the WASM heap and GPU weight buffers. Set `ple_in_ram: false` to read rows on demand.
-The indexer defaults to the GGUF value of 2048. Set `tarkh_indexer_top_k: 4096` to increase the budget.
+The indexer defaults to the GGUF value of 2048. Set `indexer_top_k: 4096` to increase the budget.
 For CPU use `n_gpu_layers: 0` with cross-origin isolation and multiple threads for RPC workers.
 
 ### Optional built-in MTP
@@ -145,13 +145,13 @@ Load the selected table with the main model in either order. The worker detects 
 ### Qwen4 attention indexer
 
 Choose **Qwen4 indexer top-k** in Basic, Tools or Multimodal before selecting the model.
-The default reads `indexer_budget` from the checkpoint (2048 for both variants). Set `tarkh_indexer_top_k` to 2048 or 4096 to override it for one load on WebGPU or WASM.
+The default reads `indexer_budget` from the checkpoint (2048 for both variants). Set `indexer_top_k` to 2048 or 4096 to override it for one load on WebGPU or WASM.
 This sets `qwen4exp.attention.indexer.top_k` in the in-memory GGUF. Leave the same key out of `kv_overrides`.
 
 ```js
 await wllama.loadModel([model, ple], {
   n_ctx: 8192, n_batch: 512, n_ubatch: 512,
-  tarkh_indexer_top_k: 4096,
+  indexer_top_k: 4096,
 });
 ```
 

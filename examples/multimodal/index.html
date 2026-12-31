@@ -285,7 +285,7 @@
           await wllama.loadModel(local, {
             n_gpu_layers: gpu,
             ple_in_ram: ple.checked,
-            tarkh_indexer_top_k: Number(indexer.value) || undefined,
+            indexer_top_k: Number(indexer.value) || undefined,
             mmproj_offload: gpu !== 0,
             ...((tarkh || qwen4) && {
               n_ctx: 4096,

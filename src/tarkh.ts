@@ -572,10 +572,7 @@ export function qwen4LayerFormats(variant: Qwen4Variant, layer: number) {
 export function qwen4IndexerTopK(budget: unknown, override?: number) {
   check(budget === 2048 || budget === 4096, 'Qwen4 indexer_budget');
   const topK = override === undefined ? budget : override;
-  check(
-    topK === 2048 || topK === 4096,
-    'tarkh_indexer_top_k must be 2048 or 4096'
-  );
+  check(topK === 2048 || topK === 4096, 'indexer_top_k must be 2048 or 4096');
   return topK;
 }
 

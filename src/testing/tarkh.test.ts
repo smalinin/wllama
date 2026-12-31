@@ -208,7 +208,7 @@ test('uses the Qwen4 indexer budget unless overridden at load time', () => {
   expect(qwen4IndexerTopK(4096, 2048)).toBe(2048);
   expect(() => qwen4IndexerTopK(1024, 4096)).toThrow('indexer_budget');
   for (const k of [0, 2049, 8192, NaN])
-    expect(() => qwen4IndexerTopK(2048, k)).toThrow('tarkh_indexer_top_k');
+    expect(() => qwen4IndexerTopK(2048, k)).toThrow('indexer_top_k');
 });
 
 test.each([
