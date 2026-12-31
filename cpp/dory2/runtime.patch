@@ -254,29 +254,51 @@
          ggml_webgpu_hash_combine(seed, key.kda);
          ggml_webgpu_hash_combine(seed, key.replay);
          ggml_webgpu_hash_combine(seed, key.replay_split);
-@@ -1082,10 +1086,12 @@
+@@ -714,9 +718,10 @@
+ struct ggml_webgpu_flash_attn_pipeline_key {
+     ggml_webgpu_flash_attn_common_pipeline_key common;
+     bool                                       use_sg_matrix;
++    bool                                       packed_q4;
+
+     bool operator==(const ggml_webgpu_flash_attn_pipeline_key & other) const {
+-        return common == other.common && use_sg_matrix == other.use_sg_matrix;
++        return common == other.common && use_sg_matrix == other.use_sg_matrix && packed_q4 == other.packed_q4;
+     }
+ };
+
+@@ -725,6 +730,7 @@
+         size_t seed = 0;
+         ggml_webgpu_flash_attn_hash_common_pipeline_key(seed, key.common);
+         ggml_webgpu_hash_combine(seed, key.use_sg_matrix);
++        ggml_webgpu_hash_combine(seed, key.packed_q4);
+         return seed;
+     }
+ };
+@@ -1082,10 +1088,13 @@
      int       vectorized;
      int       use_subgroup_matrix;
      bool      src_overlap;
 +    uint32_t  prefill_tile;
++    bool      packed_q6;
 
      bool operator==(const ggml_webgpu_mul_mat_pipeline_key & other) const {
          return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
 -               use_subgroup_matrix == other.use_subgroup_matrix && src_overlap == other.src_overlap;
 +               use_subgroup_matrix == other.use_subgroup_matrix && src_overlap == other.src_overlap &&
-+               prefill_tile == other.prefill_tile;
++               prefill_tile == other.prefill_tile && packed_q6 == other.packed_q6;
      }
  };
 
-@@ -1097,6 +1103,7 @@
+@@ -1097,6 +1106,8 @@
          ggml_webgpu_hash_combine(seed, key.vectorized);
          ggml_webgpu_hash_combine(seed, key.use_subgroup_matrix);
          ggml_webgpu_hash_combine(seed, key.src_overlap);
 +        ggml_webgpu_hash_combine(seed, key.prefill_tile);
++        ggml_webgpu_hash_combine(seed, key.packed_q6);
          return seed;
      }
  };
-@@ -2063,7 +2070,9 @@
+@@ -2063,7 +2074,9 @@
          ggml_webgpu_gated_delta_net_pipeline_key key = {};
          key.type                                     = context.dst->type;
          key.s_v                                      = (int) context.src2->ne[0];
@@ -287,7 +309,7 @@
          key.fused_cache                              = context.dst_fuse != nullptr;
          key.replay                                   = context.dst->src[6] != nullptr;
          key.replay_split =
-@@ -2103,6 +2112,11 @@
+@@ -2103,6 +2116,11 @@
              variant += "_replay";
          }
 
@@ -299,26 +321,39 @@
          defines.push_back("S_V=" + std::to_string(key.s_v) + "u");
          defines.push_back("WG_SIZE=" + std::to_string(key.s_v) + "u");
 
-@@ -2535,6 +2549,18 @@
+@@ -2535,6 +2553,31 @@
          key.use_subgroup_matrix = context.supports_subgroup_matrix;
          key.src_overlap         = src_overlap;
 
-+        // Dory2 and Qwen4 projections, including the two PLE matrices.
++        // Dory2, Qwen4 and Gemma 4 projections.
 +        const auto k = context.src0->ne[0], m = context.src0->ne[1];
 +        const bool qwen4 = (k == 2048 && (m == 512 || m == 8192 || m == 12288)) ||
 +                           ((k == 512 || k == 4096) && m == 2048) ||
 +                           (k == 8192 && m == 260) || (k == 256 && m == 8192);
++        const bool e2b = (k == 1536 && (m == 256 || m == 512 || m == 2048 || m == 4096 || m == 6144 || m == 12288)) ||
++                         (m == 1536 && (k == 2048 || k == 4096 || k == 6144 || k == 12288));
++        const bool e4b = (k == 2560 && (m == 512 || m == 1024 || m == 2048 || m == 4096 || m == 10240)) ||
++                         (m == 2560 && (k == 2048 || k == 4096 || k == 10240));
++        const bool a4b = (k == 2816 && (m == 1024 || m == 2048 || m == 2112 || m == 4096 || m == 8192)) ||
++                         (m == 2816 && (k == 2112 || k == 4096 || k == 8192));
++        const bool gemma4 = ((e2b || e4b) && (key.src0_type == GGML_TYPE_Q4_K || key.src0_type == GGML_TYPE_Q6_K)) ||
++                            ((e4b || a4b) && key.src0_type == GGML_TYPE_Q8_0);
++
 +        const bool k_quant = key.src0_type >= GGML_TYPE_Q2_K && key.src0_type <= GGML_TYPE_Q6_K;
 +        if (!key.use_subgroup_matrix && !src_overlap && context.vendor == "nvidia" && context.max_wg_size >= 256 &&
-+            key.src1_type == GGML_TYPE_F32 && (qwen4 || k == 3072 || m == 3072) &&
++            key.src1_type == GGML_TYPE_F32 && (qwen4 || gemma4 || k == 3072 || m == 3072) &&
 +            (k_quant || key.src0_type == GGML_TYPE_Q8_0 || (qwen4 && key.src0_type == GGML_TYPE_IQ4_XS))) {
 +            key.prefill_tile = context.dst->ne[1] <= 16 ? 1 : 4;
++            // Nanbeige 4.3 projections. K is a multiple of the full 32-element tile.
++            key.packed_q6 = key.prefill_tile == 4 && key.src0_type == GGML_TYPE_Q6_K &&
++                            ((k == 3072 && (m == 1024 || m == 6144 || m == 10752)) ||
++                             (m == 3072 && (k == 6144 || k == 10752)));
 +        }
 +
          auto it = mul_mat_fast_pipelines.find(key);
          if (it != mul_mat_fast_pipelines.end()) {
              return it->second;
-@@ -2637,9 +2663,18 @@
+@@ -2637,9 +2680,21 @@
              tile_k = is_quant ? WEBGPU_MUL_MAT_REG_TILE_K_QUANT : WEBGPU_MUL_MAT_REG_TILE_K_FLOAT;
          }
 
@@ -326,7 +361,10 @@
 +        const uint32_t tile_n = key.prefill_tile ? key.prefill_tile : WEBGPU_MUL_MAT_TILE_N;
 +        const uint32_t wg_m = key.prefill_tile ? 16 : WEBGPU_MUL_MAT_WG_SIZE_M;
 +        const uint32_t wg_n = key.prefill_tile ? 16 : WEBGPU_MUL_MAT_WG_SIZE_N;
-+        if (key.prefill_tile) {
++        if (key.packed_q6) {
++            defines.push_back("PACKED_Q6_TILE");
++            variant += "_packed_q6";
++        } else if (key.prefill_tile) {
 +            defines.push_back("PAD_QUANT_TILE");
 +            variant += "_prefill_" + std::to_string(key.prefill_tile);
 +        }
@@ -339,7 +377,7 @@
 
          // Subgroup matrix specifics
          if (key.use_subgroup_matrix) {
-@@ -2666,8 +2701,8 @@
+@@ -2666,8 +2721,8 @@
          }
 
          if (!key.use_subgroup_matrix) {
@@ -350,7 +388,7 @@
              defines.push_back("TILE_K=" + std::to_string(tile_k) + "u");
          }
 
-@@ -2675,8 +2710,8 @@
+@@ -2675,8 +2730,8 @@
 
          auto decisions                 = std::make_shared<ggml_webgpu_mul_mat_shader_decisions>();
          decisions->tile_k              = tile_k;
@@ -361,7 +399,7 @@
          decisions->use_subgroup_matrix = key.use_subgroup_matrix;
          if (key.use_subgroup_matrix) {
              decisions->subgroup_m        = WEBGPU_MUL_MAT_SUBGROUP_M;
-@@ -2685,9 +2720,9 @@
+@@ -2685,9 +2740,9 @@
              decisions->subgroup_matrix_n = WEBGPU_MUL_MAT_SUBGROUP_MATRIX_N;
              decisions->wg_size           = context.max_subgroup_size;
          } else {
@@ -374,11 +412,14 @@
              decisions->mul_mat_wg_size = WEBGPU_MUL_MAT_WG_SIZE;
          }
 
-@@ -2820,6 +2855,22 @@
-
+@@ -2821,6 +2876,26 @@
          // VEC/SCALAR controls
          defines.push_back(key.vectorized ? "VEC" : "SCALAR");
-+
+
++        if (context.vendor == "nvidia" && key.n_experts == 128 && key.src1_type == GGML_TYPE_F32 &&
++            (key.src0_type == GGML_TYPE_Q4_0 || key.src0_type == GGML_TYPE_Q4_K)) {
++            defines.push_back("PAD_QUANT_TILE");
++        }
 +        // Qwen4 IQ experts share the padded 32-wide layout used by dense projections.
 +        if (context.vendor == "nvidia" && key.n_experts == 256 && key.src1_type == GGML_TYPE_F32) {
 +            switch (key.src0_type) {
@@ -394,9 +435,50 @@
 +                default: break;
 +            }
 +        }
-
++
          // mul_mat_id is register-tile only.
          const uint32_t tile_k =
+             ggml_is_quantized(context.src0->type) ? WEBGPU_MUL_MAT_REG_TILE_K_QUANT : WEBGPU_MUL_MAT_REG_TILE_K_FLOAT;
+@@ -3341,6 +3416,19 @@
+             GGML_ASSERT(max_kv_tile > 0);
+         }
+
++        // Reuse each unpacked KV block across 16 queries on Nanbeige 4.3.
++        // The register shader needs 16x128 f32 Q, 64x132 f16 KV, 16x64 f16 P and mask flags.
++        key.packed_q4 = !decisions.use_sg_matrix && context.vendor == "nvidia" &&
++                        context.min_subgroup_size == 32 && context.max_subgroup_size == 32 &&
++                        context.max_wg_size >= 512 && context.wg_mem_limit_bytes >= 32 * 1024 &&
++                        key.common.k_type == GGML_TYPE_Q4_0 && key.common.v_type == GGML_TYPE_Q4_0 &&
++                        key.common.head_dim_qk == 128 && key.common.head_dim_v == 128 &&
++                        context.src0->ne[2] == 48 && context.src1->ne[2] == 8 && context.src0->ne[1] >= 16;
++        if (key.packed_q4) {
++            decisions.q_tile = 16;
++            max_kv_tile      = 64;
++        }
++
+         decisions.kv_tile = decisions.use_sg_matrix ?
+                                 std::min(max_kv_tile, context.sg_mat_n * GGML_WEBGPU_FLASH_ATTN_PREFERRED_KV_SG_TILES) :
+                                 std::min(GGML_WEBGPU_FLASH_ATTN_TILE_MAX_KV_TILE, max_kv_tile);
+@@ -3348,7 +3436,7 @@
+             decisions.use_sg_matrix ?
+                 std::max(context.max_subgroup_size, GGML_WEBGPU_FLASH_ATTN_PREFERRED_WG_SIZE) :
+                 std::min(context.max_wg_size, std::max(GGML_WEBGPU_FLASH_ATTN_PREFERRED_WG_SIZE,
+-                                                       GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE * context.max_subgroup_size));
++                                                       decisions.q_tile * context.max_subgroup_size));
+
+         if (key.common.k_direct || key.common.v_direct) {
+             decisions.kv_tile = std::min(decisions.kv_tile, GGML_WEBGPU_KV_SEQ_PAD);
+@@ -3368,6 +3456,10 @@
+         const char *             shader_src = nullptr;
+         if (!key.use_sg_matrix) {
+             shader_src = wgsl_flash_attn_tile;
++            if (key.packed_q4) {
++                defines.push_back("PACKED_Q4_KV");
++                variant += "_packed_q4";
++            }
+             defines.push_back("MIN_SUBGROUP_SIZE=" + std::to_string(context.min_subgroup_size) + "u");
+             defines.push_back("MAX_SUBGROUP_SIZE=" + std::to_string(context.max_subgroup_size) + "u");
+             variant += "_tile_sg" + std::to_string(context.min_subgroup_size) + "_" +
 --- a/ggml/src/ggml-webgpu/ggml-webgpu.cpp
 +++ b/ggml/src/ggml-webgpu/ggml-webgpu.cpp
 @@ -1596,7 +1596,7 @@
@@ -417,16 +499,34 @@
 
          (uint32_t) (src0->nb[1] / ggml_type_size(src0->type)),
          (uint32_t) (src0->nb[2] / ggml_type_size(src0->type)),
-@@ -2110,6 +2110,8 @@
-     shader_lib_ctx.src2                           = src2;
+@@ -2111,6 +2111,8 @@
      shader_lib_ctx.dst                            = dst;
      shader_lib_ctx.max_wg_size = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
-+
-+    shader_lib_ctx.vendor = ctx->global_ctx->vendor;
 
++    shader_lib_ctx.vendor = ctx->global_ctx->vendor;
++
      // Get or create pipeline
      webgpu_pipeline gather_pipeline;
-@@ -3777,12 +3779,12 @@
+     webgpu_pipeline main_pipeline;
+@@ -2330,6 +2332,7 @@
+     float m1          = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
+
+     ggml_webgpu_flash_attn_op op               = {};
++    op.shader_lib_ctx.vendor                   = ctx->global_ctx->vendor;
+     op.shader_lib_ctx.src0                     = Q;
+     op.shader_lib_ctx.src1                     = K;
+     op.shader_lib_ctx.src2                     = V;
+@@ -2338,7 +2341,8 @@
+     op.shader_lib_ctx.dst                      = dst;
+     op.shader_lib_ctx.supports_subgroups       = ctx->global_ctx->capabilities.supports_subgroups;
+     op.shader_lib_ctx.supports_subgroup_matrix = ctx->global_ctx->capabilities.supports_subgroup_matrix;
+-    op.shader_lib_ctx.max_wg_size              = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
++    op.shader_lib_ctx.max_wg_size = std::min(ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup,
++                                             ctx->global_ctx->capabilities.limits.maxComputeWorkgroupSizeX);
+     op.shader_lib_ctx.wg_mem_limit_bytes       = ctx->global_ctx->capabilities.limits.maxComputeWorkgroupStorageSize;
+     op.shader_lib_ctx.sg_mat_m                 = ctx->global_ctx->capabilities.sg_mat_m;
+     op.shader_lib_ctx.sg_mat_n                 = ctx->global_ctx->capabilities.sg_mat_n;
+@@ -3777,12 +3781,12 @@
      const int64_t       H         = src_v->ne[1];
      const int64_t       n_tokens  = src_v->ne[2];
      const int64_t       n_seqs    = src_v->ne[3];
@@ -441,7 +541,7 @@
 
      // snapshot cpy is the first real node after the gdn (skip views/no-ops)
      const ggml_tensor * cpy     = nullptr;
-@@ -5524,8 +5526,10 @@
+@@ -5524,8 +5528,10 @@
                  supports_op = op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
                                src2->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
                                op->src[4]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_F32 &&
@@ -1147,11 +1247,17 @@
      void load_arch_hparams(llama_model_loader & ml) override;
 --- a/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_decls.tmpl
 +++ b/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_decls.tmpl
-@@ -10,6 +10,15 @@
- #else
+@@ -11,6 +11,23 @@
  #define SHMEM_ELEM_TYPE f16
  #endif
-+
+
++#ifdef PACKED_Q6_TILE
++// Each 32-element row occupies eight vectors plus one padding vector.
++const PACKED_STRIDE = TILE_K / 4u + 1u;
++fn tile_index(i: u32) -> u32 {
++    return (i / TILE_K) * PACKED_STRIDE + (i % TILE_K) / 4u;
++}
++#else
 +// Offset successive 32-element rows by one bank on NVIDIA.
 +fn tile_index(i: u32) -> u32 {
 +#ifdef PAD_QUANT_TILE
@@ -1160,19 +1266,67 @@
 +    return i;
 +#endif
 +}
-
++#endif
++
  #ifdef VEC
  #define VEC_SIZE 4
-@@ -34,7 +43,7 @@
+ #define SHMEM_TYPE vec4<SHMEM_ELEM_TYPE>
+@@ -33,14 +50,18 @@
+ #define SRC0_TYPE SRC0_INNER_TYPE
  #define SRC1_TYPE SRC1_INNER_TYPE
 
++#ifndef PACKED_Q6_TILE
  fn store_shmem(val: SHMEM_ELEM_TYPE, idx: u32) {
 -    shmem[idx] = val;
 +    shmem[tile_index(idx)] = val;
  }
++#endif
  #endif // SCALAR
 
-@@ -260,7 +269,7 @@
++#ifndef PACKED_Q6_TILE
+ #define QUANT_SHMEM shmem
+ #define QUANT_OUT_TYPE f16
+ #include "quant_inner_loops.tmpl"
++#endif
+
+ #ifdef INIT_SRC0_SHMEM_FLOAT
+ fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u32) {
+@@ -68,6 +89,17 @@
+ #ifndef MUL_MAT_ID
+ #ifdef INIT_SRC1_SHMEM_FLOAT
+ fn init_shmem_src1(thread_id: u32, batch_offset: u32, offset_n: u32, k_outer: u32) {
++#ifdef PACKED_Q6_TILE
++    for (var i = thread_id * 4u; i < TILE_SRC1_SHMEM; i += TOTAL_WORKGROUP_SIZE * 4u) {
++        let row = offset_n + i / TILE_K;
++        var val = vec4<f16>(0.0);
++        if (row < params.n) {
++            let base = batch_offset + row * params.stride_11 + k_outer + i % TILE_K;
++            val = vec4<f16>(vec4<f32>(SRC1[base], SRC1[base + 1u], SRC1[base + 2u], SRC1[base + 3u]));
++        }
++        shmem[tile_index(TILE_SRC0_SHMEM + i)] = val;
++    }
++#else
+     for (var elem_idx = thread_id * VEC_SIZE; elem_idx < TILE_SRC1_SHMEM; elem_idx += TOTAL_WORKGROUP_SIZE * VEC_SIZE) {
+         let tile_n = elem_idx / TILE_K;
+         let tile_k = elem_idx % TILE_K;
+@@ -80,6 +112,7 @@
+             global_n < params.n && global_k < params.k);
+         store_shmem(SHMEM_TYPE(src1_val), TILE_SRC0_SHMEM + elem_idx);
+     }
++#endif
+ }
+ #endif // INIT_SRC1_SHMEM_FLOAT
+ #endif
+@@ -175,7 +208,7 @@
+             for (var j = 0u; j < BYTES_PER_THREAD / BYTES_PER_INNER_LOOP; j += 1) {
+                 let q_byte_offset = block_byte_base + 2u + block_offset * BYTES_PER_THREAD + j * BYTES_PER_INNER_LOOP;
+                 let q_packed = load_u32_at_src0(q_byte_offset);
+-                dequant_q4_0_packed_to_shmem(q_packed, d, shmem_idx + j * BYTES_PER_INNER_LOOP);
++                dequant_q4_0_packed_to_shmem(q_packed, d, tile_index(shmem_idx + j * BYTES_PER_INNER_LOOP));
+             }
+ #endif // INIT_SRC0_SHMEM_Q4_0
+
+@@ -260,7 +293,7 @@
              for (var j = 0u; j < BYTES_PER_THREAD / BYTES_PER_INNER_LOOP; j += 1) {
                  let q_byte_offset = block_byte_base + 2u + block_offset * BYTES_PER_THREAD + j * BYTES_PER_INNER_LOOP;
                  let q_packed = load_u32_at_src0(q_byte_offset);
@@ -1181,17 +1335,25 @@
              }
  #endif // INIT_SRC0_SHMEM_Q8_0
 
-@@ -351,7 +360,8 @@
+@@ -351,11 +384,16 @@
  const BLOCK_SIZE = 256u;
  const NQ = 4u;
 
 -fn store_shmem_kquants(val: vec4<f16>, idx: u32) {
 +fn store_shmem_kquants(val: vec4<f16>, offset: u32) {
++#ifdef PACKED_Q6_TILE
++    shmem[tile_index(offset)] = val;
++#else
 +    let idx = tile_index(offset);
      shmem[idx] = val.x;
      shmem[idx + 1] = val.y;
      shmem[idx + 2] = val.z;
-@@ -653,7 +663,8 @@
+     shmem[idx + 3] = val.w;
++#endif
+ }
+
+ fn load_byte_at_src0_aligned(byte_offset: u32) -> u32 {
+@@ -653,7 +691,8 @@
  const BLOCK_SIZE = 256u;
  const NQ = 16u;
 
@@ -1203,11 +1365,13 @@
      shmem[idx + 2] = val.z;
 --- a/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
 +++ b/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_reg_tile.wgsl
-@@ -63,7 +63,11 @@
+@@ -63,7 +63,13 @@
  const TILE_SRC0_SHMEM = TILE_K * WORKGROUP_SIZE_M * TILE_M;
  const TILE_SRC1_SHMEM = TILE_K * WORKGROUP_SIZE_N * TILE_N;
 
-+#ifdef PAD_QUANT_TILE
++#ifdef PACKED_Q6_TILE
++var<workgroup> shmem: array<vec4<f16>, (TILE_SRC0_SHMEM + TILE_SRC1_SHMEM) / TILE_K * PACKED_STRIDE>;
++#elif defined(PAD_QUANT_TILE)
 +var<workgroup> shmem: array<f16, (TILE_SRC0_SHMEM + TILE_SRC1_SHMEM) / 32u * 34u>;
 +#else
  var<workgroup> shmem: array<f16, TILE_SRC0_SHMEM + TILE_SRC1_SHMEM>;
@@ -1215,10 +1379,49 @@
 
  @compute @workgroup_size(TOTAL_WORKGROUP_SIZE)
  fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
-@@ -120,19 +124,23 @@
+@@ -91,8 +97,18 @@
+     let wg_m = wg_in_batch % wg_m_count;
+     let wg_n = wg_in_batch / wg_m_count;
+
++#ifdef PACKED_Q6_TILE
++    // Adjacent lanes write adjacent output rows.
++    let output_row_base = wg_m * WORKGROUP_SIZE_M * TILE_M + local_m;
++    let output_col_base = wg_n * WORKGROUP_SIZE_N * TILE_N + local_n;
++    const ROW_STEP = WORKGROUP_SIZE_M;
++    const COL_STEP = WORKGROUP_SIZE_N;
++#else
+     let output_row_base = wg_m * WORKGROUP_SIZE_M * TILE_M + local_m * TILE_M;
+     let output_col_base = wg_n * WORKGROUP_SIZE_N * TILE_N + local_n * TILE_N;
++    const ROW_STEP = 1u;
++    const COL_STEP = 1u;
++#endif
+
+     let dst2_stride = params.m * params.n;
+     let dst3_stride = dst2_stride * params.bs02 * params.broadcast2;
+@@ -120,24 +136,49 @@
 
          workgroupBarrier();
 
++#ifdef PACKED_Q6_TILE
++        for (var kk = 0u; kk < TILE_K / 4u; kk++) {
++            var a: array<vec4<f32>, TILE_M>;
++            for (var tm = 0u; tm < TILE_M; tm++) {
++                let row = local_m + tm * WORKGROUP_SIZE_M;
++                a[tm] = vec4<f32>(shmem[row * PACKED_STRIDE + kk]);
++            }
++            for (var tn = 0u; tn < TILE_N; tn++) {
++                let row = WORKGROUP_SIZE_M * TILE_M + local_n + tn * WORKGROUP_SIZE_N;
++                let b = vec4<f32>(shmem[row * PACKED_STRIDE + kk]);
++                for (var tm = 0u; tm < TILE_M; tm++) {
++                    // Preserve the scalar f32 accumulation order.
++                    acc[tm][tn] += a[tm].x * b.x;
++                    acc[tm][tn] += a[tm].y * b.y;
++                    acc[tm][tn] += a[tm].z * b.z;
++                    acc[tm][tn] += a[tm].w * b.w;
++                }
++            }
++        }
++#else
 +#ifdef PAD_QUANT_TILE
 +        let k_end = TILE_K;
 +#else
@@ -1241,6 +1444,25 @@
                  for (var tm = 0u; tm < TILE_M; tm++) {
                        acc[tm][tn] += f32(src0_tile[tm]) * f32(src1_val);
                  }
+             }
+         }
++#endif
+
+         workgroupBarrier();
+     }
+@@ -145,10 +186,10 @@
+     let dst_batch_offset = params.offset_dst + dst3_idx * dst3_stride + dst2_idx * dst2_stride;
+
+     for (var tn = 0u; tn < TILE_N; tn++) {
+-        let global_col = output_col_base + tn;
++        let global_col = output_col_base + tn * COL_STEP;
+         if (global_col < params.n) {
+             for (var tm = 0u; tm < TILE_M; tm += VEC_SIZE) {
+-                let global_row = output_row_base + tm;
++                let global_row = output_row_base + tm * ROW_STEP;
+                 if (global_row < params.m) {
+                     let dst_idx = dst_batch_offset + global_col * params.m + global_row;
+                     dst[dst_idx/VEC_SIZE] = store_val(acc, tn, tm);
 --- a/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_id.wgsl
 +++ b/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_id.wgsl
 @@ -55,7 +55,11 @@
@@ -1311,3 +1533,112 @@
      // the matmul writes only the rows that an expert owns, so zero the rows of the skipped slots
      for (var i: u32 = 0; i < ids_slots_num; i += 1) {
          let row = i / params.n_expert_used;
+--- a/ggml/src/ggml-webgpu/wgsl-shaders/quant_inner_loops.tmpl
++++ b/ggml/src/ggml-webgpu/wgsl-shaders/quant_inner_loops.tmpl
+@@ -1,4 +1,13 @@
+ #ifdef U32_DEQUANT_HELPERS
++#ifdef PACKED_Q4_KV
++fn dequant_q4_0_packed_to_shmem(q: u32, d: f32, dst_idx: u32) {
++    let v = vec4<u32>(q) >> vec4<u32>(0, 8, 16, 24);
++    let lo = v & vec4<u32>(15u);
++    let hi = (v >> vec4<u32>(4u)) & vec4<u32>(15u);
++    QUANT_SHMEM[dst_idx / 4u] = vec4<f16>((vec4<f32>(lo) - 8.0) * d);
++    QUANT_SHMEM[dst_idx / 4u + 4u] = vec4<f16>((vec4<f32>(hi) - 8.0) * d);
++}
++#else
+ fn dequant_q4_0_packed_to_shmem(q_packed: u32, d: f32, dst_idx: u32) {
+     for (var k = 0u; k < 4u; k++) {
+         let q_byte = get_byte(q_packed, k);
+@@ -17,3 +26,4 @@
+     }
+ }
+ #endif
++#endif
+--- a/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_tile.wgsl
++++ b/ggml/src/ggml-webgpu/wgsl-shaders/flash_attn_tile.wgsl
+@@ -18,16 +18,24 @@
+ const SCORE_REGS_PER_LANE: u32 = (KV_TILE + MIN_SUBGROUP_SIZE - 1u) / MIN_SUBGROUP_SIZE;
+ const OUT_REGS_PER_LANE: u32 = (V_CHUNKS + MIN_SUBGROUP_SIZE - 1u) / MIN_SUBGROUP_SIZE;
+
++#ifdef PACKED_Q4_KV
++#define K_ROW_STRIDE (HEAD_DIM_QK + 4)
++#else
+ // pad K rows by one 32-bit bank: each lane reads its own K row, a power-of-two stride puts all lanes on the same bank
+ #define K_ROW_STRIDE (HEAD_DIM_QK + 2)
++#endif
+
+ #if !defined(K_DIRECT) || !defined(V_DIRECT)
+ #define STAGING_SHMEM kv_shmem
+ #define STAGING_OUT_TYPE f16
+ #include "flash_attn_staging.tmpl"
+ const kv_shmem_size = KV_TILE * max(K_ROW_STRIDE, HEAD_DIM_V);
++#ifdef PACKED_Q4_KV
++var<workgroup> kv_shmem: array<vec4<f16>, kv_shmem_size / 4>;
++#else
+ var<workgroup> kv_shmem: array<f16, kv_shmem_size>;
+ #endif
++#endif
+
+ var<workgroup> q_shmem: array<Q_TYPE, Q_TILE * HEAD_DIM_QK>;
+ #ifdef MASK
+@@ -120,6 +128,20 @@
+         let out_slots = min(OUT_REGS_PER_LANE, (V_CHUNKS + subgroup_size - 1u) / subgroup_size);
+
+ #ifdef MASK
++#ifdef PACKED_Q4_KV
++        // One subgroup per query row. Only one lane needs to publish visibility.
++        var visible = false;
++        for (var slot = 0u; slot < SCORE_REGS_PER_LANE; slot++) {
++            let col = sg_inv_id + slot * subgroup_size;
++            if (row_active && col < kv_count) {
++                let idx = mask_global_offset + subgroup_id * params.seq_len_kv + kv_tile + col;
++                visible = visible || f32(mask[idx]) > -1e30;
++            }
++        }
++        if (subgroupAny(visible) && sg_inv_id == 0u) {
++            atomicOr(&tile_visible_atomic, 1u);
++        }
++#else
+         let n_rows = min(Q_TILE, params.seq_len_q - q_row_start);
+         for (var i = local_id.x; i < n_rows * kv_count; i += WG_SIZE) {
+             let m = f32(mask[mask_global_offset + (i / kv_count) * params.seq_len_kv + kv_tile + i % kv_count]);
+@@ -127,6 +149,7 @@
+                 atomicOr(&tile_visible_atomic, 1u);
+             }
+         }
++#endif
+         workgroupBarrier();
+         if (local_id.x == 0u) {
+             tile_visible = atomicLoad(&tile_visible_atomic);
+@@ -168,11 +191,15 @@
+                         q_shmem[q_off + 2u],
+                         q_shmem[q_off + 3u]);
+                     let kv_off = kv_local * K_ROW_STRIDE + chunk * 4u;
++#ifdef PACKED_Q4_KV
++                    let kv = kv_shmem[kv_off / 4u];
++#else
+                     let kv = vec4<f16>(
+                         kv_shmem[kv_off + 0u],
+                         kv_shmem[kv_off + 1u],
+                         kv_shmem[kv_off + 2u],
+                         kv_shmem[kv_off + 3u]);
++#endif
+                     dot_val += dot(vec4<f32>(qv), vec4<f32>(kv));
+                 }
+ #ifdef LOGIT_SOFTCAP
+@@ -230,11 +257,15 @@
+                 for (var kv_local = 0u; kv_local < kv_count; kv_local += 1u) {
+                     let p = f32(p_shmem[subgroup_p_offset + kv_local]);
+                     let kv_off = kv_local * HEAD_DIM_V + chunk * 4u;
++#ifdef PACKED_Q4_KV
++                    let v4 = kv_shmem[kv_off / 4u];
++#else
+                     let v4 = vec4<f16>(
+                         kv_shmem[kv_off + 0u],
+                         kv_shmem[kv_off + 1u],
+                         kv_shmem[kv_off + 2u],
+                         kv_shmem[kv_off + 3u]);
++#endif
+                     acc += p * vec4<f32>(v4);
+                 }
+                 out_regs[reg_idx] = acc;
