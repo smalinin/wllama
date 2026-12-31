@@ -770,10 +770,11 @@ struct wllama_context
     bool on_gpu = false;
     const int64_t i_arch = gguf_find_key(gguf, "general.architecture");
     // Idle slots copy the full KV state into WASM. Partial checkpoints also copy the sliding window.
+    // Nanbeige 4.3 has 44 KV layers (num_loops = 2), about 50 KB per token: the state of a long prompt does not fit next to its read-back.
     if (params.n_ctx >= 32768 && i_arch >= 0 && gguf_get_kv_type(gguf, i_arch) == GGUF_TYPE_STRING)
     {
       const std::string arch = gguf_get_val_str(gguf, i_arch);
-      if (arch == "inkling2_loop" || arch == "inkling2")
+      if (arch == "inkling2_loop" || arch == "inkling2" || arch == "nanbeige")
       {
         if (req.n_ctx_checkpoints.is_null())
           params.n_ctx_checkpoints = 0;

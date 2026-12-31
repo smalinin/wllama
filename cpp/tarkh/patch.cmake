@@ -513,6 +513,10 @@ ${needle}")
     }
     if (op->op == GGML_OP_LIGHTNING_INDEXER) return qwen_indexer_supports(op);
     ${needle}")
+        # emdawnwebgpu copies each mapped range into the wasm heap, and writes at address 0 when that allocation fails.
+        # A saved prompt holds its whole state in the heap too, so read it back in small chunks instead of up to maxBufferSize.
+        tvq_replace("if (sum_tensor_size + td.staging_size > global_ctx->capabilities.limits.maxBufferSize) {"
+                    "if (sum_tensor_size + td.staging_size > (sum_tensor_size ? std::min<size_t>(global_ctx->capabilities.limits.maxBufferSize, 64u << 20) : global_ctx->capabilities.limits.maxBufferSize)) {")
     endif()
     set(out "${CMAKE_CURRENT_BINARY_DIR}/tvq-${name}")
     file(CONFIGURE OUTPUT "${out}" CONTENT "${source}" @ONLY)
