@@ -79,7 +79,8 @@ export interface LoadModelParams {
   // For Inkling 2 on WebGPU with n_ctx >= 32768, idle slot copies default to off.
   cache_idle_slots?: boolean;
   n_cache_reuse?: number;
-  // Max checkpoints per slot. Defaults to 32, or 0 for Inkling 2 on WebGPU with n_ctx >= 32768.
+  // Max checkpoints per slot. Defaults to 32, 1 for Qwen4 with PLE, or 0 for
+  // Dory2 on CPU and for Inkling 2 on WebGPU with n_ctx >= 32768.
   n_ctx_checkpoints?: number;
   checkpoint_min_step?: number; // min tokens between checkpoints (default: 8192, 0 = no minimum)
   lora_adapters?: {

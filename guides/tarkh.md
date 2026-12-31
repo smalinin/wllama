@@ -61,7 +61,17 @@ One sequence with 4096 cells uses the following cache storage, excluding recurre
 | Q8_0 | 42.5 MiB | 10.625 MiB |
 | Q4_0 | 22.5 MiB | 5.625 MiB |
 
-The Qwen4 loader defaults to one sequence and zero context checkpoints.
+The Qwen4 loader defaults to one sequence and one context checkpoint for both Tarkh and split GSQ-RCO GGUF.
+The checkpoint lets the recurrent layers return to the last prompt when you regenerate a reply.
+It uses about 63 MiB of additional memory for this model and takes time to save.
+Set `n_ctx_checkpoints: 0` in `loadModel` to disable it if you only append messages.
+
+Keep `cache_prompt` enabled (the default) and reuse the same Wllama instance.
+Append the entire assistant message to the history, including `reasoning_content` and `tool_calls` when present.
+When streaming, accumulate `delta.reasoning_content` separately from `delta.content`.
+Changing the reasoning mode or tool definitions changes the beginning of the prompt and can require a full prefill.
+Check `usage.prompt_tokens_details.cached_tokens` to see how much of the prompt was reused.
+
 By default, the worker preloads all 128 PLE shards for faster prefill (`tarkh_ple_in_ram: true`). See the extra system RAM per table below.
 To reduce memory use, set `tarkh_ple_in_ram: false` in `loadModel` or uncheck **Preload Qwen4 PLE in RAM** before selecting the files in Basic, Tools or Multimodal.
 In this mode, the worker reads rows in parallel and caches up to 4 MiB of packed data plus JS overhead.

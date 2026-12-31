@@ -764,7 +764,8 @@ export class Wllama {
         params = {
           ...params,
           n_parallel: params.n_parallel ?? 1,
-          n_ctx_checkpoints: params.n_ctx_checkpoints ?? 0,
+          // Retrying a prompt requires rolling back Qwen4's recurrent state.
+          n_ctx_checkpoints: params.n_ctx_checkpoints ?? 1,
           ...(quantizedV && { flash_attn: true }),
         };
       }

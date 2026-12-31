@@ -1,4 +1,6 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
+import { Wllama } from '../wllama';
+import { ProxyToWorker } from '../worker';
 import { GgufType as T, Writer, readHeader } from '../gguf-split';
 import { prepareBlobs } from '../utils';
 import { qwen4Template } from '../tarkh';
@@ -89,4 +91,38 @@ test('rejects missing, duplicate and unsupported Qwen4 PLE shards', async () => 
   await expect(
     prepareBlobs([main, shard(1, 99, 160003584 * 18)])
   ).rejects.toThrow('PLE shard');
+});
+
+test.each([
+  [undefined, 1],
+  [0, 0],
+  [2, 2],
+])('Qwen4 sets context checkpoints for option %s', async (option, expected) => {
+  const w = new Wllama(
+    { default: '/src/wasm/wllama.wasm' },
+    { suppressNativeLog: true }
+  );
+  w.setCompat(null);
+  // Inspect the load request before native code reads the synthetic tensors.
+  const stop = new Error('load intercepted');
+  const action = vi
+    .spyOn(ProxyToWorker.prototype, 'wllamaAction')
+    .mockRejectedValueOnce(stop);
+  try {
+    await expect(
+      w.loadModel([shard(0, 0, 512), shard(1, 41, 160003584 * 18)], {
+        n_gpu_layers: 0,
+        n_threads: 1,
+        tarkh_ple_in_ram: false,
+        ...(option !== undefined && { n_ctx_checkpoints: option }),
+      })
+    ).rejects.toBe(stop);
+    expect(action).toHaveBeenCalledWith(
+      'load',
+      expect.objectContaining({ n_ctx_checkpoints: expected })
+    );
+  } finally {
+    action.mockRestore();
+    await w.exit();
+  }
 });
