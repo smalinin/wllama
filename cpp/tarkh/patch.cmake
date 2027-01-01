@@ -120,22 +120,22 @@ ${needle}
     elseif(name STREQUAL "llama-graph.cpp")
         tvq_replace("const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);" [=[bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
 
-    // WebGPU Flash Attention takes a per-head mask but not an indexed relative bias.
+    // Only expand the indexed bias if quantized V needs the regular attention fallback.
     if (use_flash_attn && bias && bias_idxs && !kv_rows && cparams.offload_kqv &&
         (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_INKLING2) &&
         (v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0) &&
         std::strcmp(ggml_backend_dev_name(model.dev_layer(il)), "WebGPU") == 0) {
-        ggml_tensor * table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
-        ggml_tensor * dense = ggml_get_rows(ctx0, table, bias_idxs);
-        dense = ggml_reshape_4d(ctx0, dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
-        dense = ggml_permute(ctx0, dense, 2, 0, 1, 3);
-        kq_mask = ggml_add(ctx0, ggml_cast(ctx0, dense, kq_mask->type), kq_mask);
-        bias = nullptr;
-        bias_idxs = nullptr;
-
-        // Without a matching kernel, unpack V on the GPU before the regular attention transpose.
         ggml_tensor * probe = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_bias(probe, bias, bias_idxs);
         if (!ggml_backend_dev_supports_op(model.dev_layer(il), probe)) {
+            ggml_tensor * table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
+            ggml_tensor * dense = ggml_get_rows(ctx0, table, bias_idxs);
+            dense = ggml_reshape_4d(ctx0, dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
+            dense = ggml_permute(ctx0, dense, 2, 0, 1, 3);
+            kq_mask = ggml_add(ctx0, ggml_cast(ctx0, dense, kq_mask->type), kq_mask);
+            bias = nullptr;
+            bias_idxs = nullptr;
+
             use_flash_attn = false;
             ggml_tensor * rows = ggml_arange(ctx0, 0.0f, float(v->ne[1]), 1.0f);
             rows = ggml_repeat_4d(ctx0, ggml_cast(ctx0, rows, GGML_TYPE_I32), v->ne[1], v->ne[2], n_stream, 1);
@@ -368,6 +368,19 @@ ${needle}
                 break;
             default: break;
         }
+        // Inkling gate/up rows use 144 lanes. Down rows use 72 or 144.
+        if (context.supports_subgroups && context.vendor == \"nvidia\" &&
+            key.n_experts == 128 && context.src0->ne[1] == 2304) {
+            if (context.src0->ne[0] == 1152 && key.src0_type == GGML_TYPE_Q2_0) {
+                key.wg_size = 96;
+            } else if ((context.src0->ne[0] == 1152 && key.src0_type == GGML_TYPE_IQ4_NL) ||
+                       (context.src0->ne[0] == 2304 &&
+                        (key.src0_type == GGML_TYPE_IQ1_S || key.src0_type == GGML_TYPE_IQ1_M ||
+                         key.src0_type == GGML_TYPE_IQ2_XXS || key.src0_type == GGML_TYPE_IQ2_XS ||
+                         key.src0_type == GGML_TYPE_IQ2_S))) {
+                key.wg_size = 160;
+            }
+        }
         ${needle}")
         tvq_replace("uint32_t wg_size        = WEBGPU_MUL_MAT_VEC_WG_SIZE;"
                     "uint32_t wg_size        = key.wg_size;")
@@ -412,6 +425,9 @@ ${needle}")
         ((src0->ne[0] == 2048 && src0->ne[1] == 512) || (src0->ne[0] == 512 && src0->ne[1] == 2048));
     if (dst->ne[2] == 1 || qwen4_batch) {
         return ggml_webgpu_mul_mat_id_vec")
+        set(needle "webgpu_pipeline pipeline = ctx->shader_lib->get_mul_mat_id_vec_pipeline(shader_lib_ctx);")
+        tvq_replace("${needle}" "shader_lib_ctx.vendor = ctx->global_ctx->vendor;
+    ${needle}")
         # Both MUL_MAT_ID shaders already implement Q2_0. Enable them for F32 activations.
         tvq_replace([=[case GGML_TYPE_Q1_0:
                         case GGML_TYPE_Q4_0:]=] [=[case GGML_TYPE_Q1_0:
@@ -471,7 +487,7 @@ struct webgpu_context_struct {
     ${needle}")
         set(needle "webgpu_pipeline memset_pipeline;")
         tvq_replace("${needle}" "${needle}
-    webgpu_pipeline tvq_rotate, tvq_matmul[4], tvq_mixed_matmul, qwen_indexer;
+    webgpu_pipeline tvq_rotate, tvq_matmul[4], tvq_mixed_matmul, qwen_indexer, inkling_bias;
     webgpu_pipeline tvq_pack, tvq_routed, tvq_dense;
     webgpu_pipeline neu_rotate, neu_matmul, neu_dense, neu_grouped, neu_moe, neu_pair;
     wgpu::Buffer packed_scratch;
@@ -497,6 +513,9 @@ ${needle}")
         src0->ne[0] == 1152 && src0->ne[1] == 2304 && src0->ne[2] == 128 && node->ne[1] == 8) {
         ctx->batch_params = true;
         ctx->neu_active = true;
+    }
+    if (node->op == GGML_OP_PAD) {
+        if (auto cmd = inkling_bias(ctx, cgraph, node_idx, num_encoded_ops)) return cmd;
     }
     if (node->op == GGML_OP_LIGHTNING_INDEXER) return qwen_indexer(ctx, node);
     if (ctx->neu_active && (node->op == GGML_OP_ADD || node->op == GGML_OP_UNARY)) {
@@ -544,7 +563,7 @@ tvq_source(ggml-base ggml/src/ggml-backend.cpp)
 tvq_source(ggml-base ggml/src/ggml-alloc.c)
 tvq_source(ggml-cpu ggml/src/ggml-cpu/ggml-cpu.c)
 if(TARGET ggml-webgpu)
-    foreach(shader params rotate matmul prefill indexer)
+    foreach(shader params rotate matmul prefill indexer inkling_bias)
         set(path "${CMAKE_CURRENT_LIST_DIR}/${shader}.wgsl")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
         file(READ "${path}" ${shader})
@@ -571,6 +590,7 @@ fn neu_dot4(a: u32, b: u32) -> i32 {
     return sum;
 }
 ${neu_trellis}${neu_scalar})wgsl\";
+         static const char * inkling_bias_src = R\"wgsl(${inkling_bias})wgsl\";
          static const char * qwen_indexer_src = R\"wgsl(${indexer})wgsl\";
          static const char * tvq_rotate_src = R\"wgsl(${params}${rotate})wgsl\";
          static const char * tvq_prefill_src = R\"wgsl(${params}${prefill})wgsl\";

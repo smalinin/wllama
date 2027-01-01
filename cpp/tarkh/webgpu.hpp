@@ -147,3 +147,39 @@ static webgpu_encoded_op qwen_indexer(webgpu_context & ctx, ggml_tensor * dst) {
     params.push_back(count);
     return ggml_backend_webgpu_build(ctx, pipeline, std::move(params), std::move(bindings), x, y);
 }
+
+// Inkling Mini decode: fuse right padding, relative projection and sink subtraction.
+static std::optional<webgpu_encoded_op> inkling_bias(webgpu_context & ctx, ggml_cgraph * graph, int idx, int & num_ops) {
+    auto ** n = graph->nodes + idx;
+    // ggml_can_fuse requires equal shapes, but this projection changes the shape.
+    if (idx + 3 > graph->n_nodes || n[1]->op != GGML_OP_MUL_MAT || n[2]->op != GGML_OP_SUB ||
+        !(n[0]->flags & n[1]->flags & n[2]->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        !ggml_node_has_n_uses(graph, idx, 1) || !ggml_node_has_n_uses(graph, idx+1, 1) ||
+        n[1]->src[0] != n[0] || n[2]->src[0] != n[1] ||
+        n[0]->op_params[3] != 1 || n[0]->op_params[8] != 0 || !ggml_is_matrix(n[0])) return std::nullopt;
+    auto * w = n[0]->src[0];
+    auto * x = n[1]->src[1];
+    auto * sink = n[2]->src[1];
+    auto * dst = n[2];
+    if (w->ne[0] != 16 || w->ne[1] != 1024 || n[0]->ne[0] != 16 || n[0]->ne[1] != 1025 ||
+        x->ne[0] != 16 || x->ne[1] != 24 || sink->ne[0] != 1 || sink->ne[1] != 24 ||
+        dst->ne[0] != 1025 || dst->ne[1] != 24) return std::nullopt;
+    auto & gpu = *ctx->global_ctx;
+    std::vector<uint32_t> params;
+    std::vector<wgpu::BindGroupEntry> entries;
+    for (auto * t : {w, x, sink, dst}) {
+        if (!ggml_is_matrix(t) || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return std::nullopt;
+        for (auto * prev : {w, x, sink, dst}) {
+            if (prev == t) break;
+            if (ggml_webgpu_tensor_binding_overlap(ctx->global_ctx, prev, t)) return std::nullopt;
+        }
+        const uint32_t size = (t == w || t == x) ? 16 : 4;
+        const auto offset = ggml_webgpu_tensor_misalignment(ctx, t);
+        if (offset % size) return std::nullopt;
+        params.push_back(offset / size);
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, entries.size(), t));
+    }
+    if (!gpu.inkling_bias.pipeline) gpu.inkling_bias = ggml_webgpu_create_pipeline(gpu.device, inkling_bias_src, "inkling_bias");
+    num_ops = 3;
+    return ggml_backend_webgpu_build(ctx, gpu.inkling_bias, params, entries, 8, 24);
+}
